@@ -1,0 +1,22 @@
+#:schema https://www.schemastore.org/prek.json
+default_install_hook_types = ["pre-commit", "pre-push"]
+
+# hooks hold no command of their own — they call recipes; a hooked recipe never rewrites a file
+[[repos]]
+repo = "local"
+hooks = [
+	{ id = "just-check", name = "just check", entry = "just check", language = "system", pass_filenames = false },
+	{ id = "just-dprint-check", name = "just dprint-check", entry = "just dprint-check", language = "system", pass_filenames = false },
+	{ id = "just-secrets", name = "just secrets", entry = "just secrets", language = "system", pass_filenames = false, stages = [
+		"pre-push",
+	] },
+]
+
+[[repos]]
+repo = "builtin"
+hooks = [
+	{ id = "check-merge-conflict" },
+	{ id = "detect-private-key" },
+	{ id = "check-added-large-files" },
+	{ id = "check-toml" },
+]
