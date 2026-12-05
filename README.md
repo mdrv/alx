@@ -86,6 +86,7 @@ tweaks belong in `~/.u.nuon` and the u27 dotfiles afterwards.
 | `space`       | pick tasks (checkbox)                                                                                    |
 | `enter`       | details of the highlighted task (plan + form; runs it from there); with picked tasks: confirm + run them |
 | `x`           | run the checked tasks now (or the highlighted one)                                                       |
+| `b`           | open the details of the next task the queue needs (`n` is reserved by the task table)                    |
 | `/`           | filter the list                                                                                          |
 | `r`           | re-run every check                                                                                       |
 | `tab`         | move between the settings fields and the list                                                            |
