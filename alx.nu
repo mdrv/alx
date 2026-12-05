@@ -621,18 +621,25 @@ def tasks-base [] {
             task: "sudoers: %wheel"
             kind: "apply"
             arch: "any"
-            does: "uncomment %wheel ALL=(ALL:ALL) ALL, visudo -c"
+            does: "uncomment %wheel NOPASSWD (or plain %wheel), visudo -c"
             hint: ""
             check: {|_|
-                if (has-line (tgt etc sudoers) '^%wheel ALL=\(ALL:ALL\) ALL') {
-                    st "done" "enabled"
+                let f = (tgt etc sudoers)
+                let plain = (has-line $f '^%wheel ALL=\(ALL:ALL\) ALL$')
+                let nopw = (has-line $f '^%wheel ALL=\(ALL:ALL\) NOPASSWD: ALL$')
+                if $nopw {
+                    st "done" "wheel NOPASSWD"
+                } else if $plain {
+                    st "done" "enabled — password required"
                 } else {
                     st "todo" "commented out"
                 }
             }
             plan: {|_|
                 [
-                    {sh: $"sed -i 's/^#%wheel/%wheel/' (tgt etc sudoers)"}
+                    {
+                        sh: $"sed -i 's/^# %wheel ALL=\(ALL:ALL\) NOPASSWD: ALL/%wheel ALL=\(ALL:ALL\) NOPASSWD: ALL/' (tgt etc sudoers)"
+                    }
                     {ch: "visudo -c"}
                 ]
             }
@@ -1306,10 +1313,10 @@ def tasks-mirrors [] {
         {
             id: "mirrors.reflector"
             group: "mirrors"
-            task: "Indonesian mirrors"
+            task: "fastest mirrors"
             kind: "apply"
             arch: "x86_64"
-            does: "reflector --country Indonesia --latest 10"
+            does: "reflector --latest 20 --protocol https --sort rate (global)"
             hint: "ALARM keeps its own mirrorlist — edit /etc/pacman.d/mirrorlist by hand there."
             check: {|ctx|
                 let n = (file-lines (sp etc pacman.d mirrorlist) | where {|l|
@@ -1325,7 +1332,7 @@ def tasks-mirrors [] {
                 [
                     {sh: "pacman -S --needed --noconfirm reflector"}
                     {
-                        sh: "reflector --country Indonesia --latest 10 --save /etc/pacman.d/mirrorlist"
+                        sh: "reflector --latest 20 --protocol https --sort rate --save /etc/pacman.d/mirrorlist"
                     }
                 ]
             }

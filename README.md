@@ -36,7 +36,7 @@ the `iso.*` tasks; on an installed system it shows the post-install ones.
 | storage   | boot  | swapfile, `/etc/fstab`¹, fstab mount options¹, `/db` NOCOW, subvolume `@z`, data roots `/g /m /n /o /c /x /z` |
 | boot      | boot  | Limine EFI binary (+ pacman hook re-copying it), NVRAM entry at BootOrder[0], single-entry `limine.conf`      |
 | snapshots | boot  | `/usr/local/bin/snapshot.nu`, cronie + root crontab (7 daily, 2 weekly)                                       |
-| mirrors   | boot  | Indonesian mirrors via reflector                                                                              |
+| mirrors   | boot  | fastest mirrors via reflector (global rate-sort)                                                              |
 | mdrv      | boot  | `[mdrv]` pacman repository (mdrv.github.io/alarm), paru, u27 dotfiles + `~/.u.nuon`                           |
 
 ¹ `iso.disk` never accepts a free-typed device: it refuses the ISO medium itself,
