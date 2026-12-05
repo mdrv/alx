@@ -2666,7 +2666,7 @@ def build [rows: list<any>, s: record] {
     | tui split --vertical --sizes [3 1fr] [
         (tui split --sizes $cols $boxes)
         (tui split --sizes [66 1fr] [
-            (tui table --id tasks --title "✓ done · ◐ part · ✗ todo · » run · prio digit: 1 gate 2 core 3 boot 4 extra 5 last" --multi --columns [task])
+            (tui table --id tasks --title "✓ done · ◐ part · ✗ todo · » run · prio digit: 1 gate 2 core 3 boot 4 extra 5 last" --multi --columns [task] --focus)
             (tui split --vertical --sizes [1fr 12] [
                 (tui preview --id info --title "task" --from tasks {|row| task-info $row })
                 (tui log --id outlog --title "output" --max-lines 500 --from tasks {|row| log-lines $row.id })
@@ -2675,16 +2675,10 @@ def build [rows: list<any>, s: record] {
     ]
     | tui search --id q --bind / --title "filter"
     | tui label --id foot --status (summary $rows)
-    | tui bind enter {|state|
-        # enter = details of the highlighted task (form + plan, not a run)
-        let one = $state.values.tasks?.row? | default []
-        if ($one | is-empty) or ($one | describe | str starts-with "table") {
-            null
-        } else {
-            {action: details, selected: [$one]}
-        }
-    }
     | tui bind x {|state|
+        # x = run: the checked rows, else the highlighted one.
+        # (bare enter = details is handled by the table's own submit in
+        # tui-main — the focused table's submit overrides bind actions)
         # x = run: the checked rows, else the highlighted one
         let checked = $state.values.tasks?.checked? | default []
         if ($checked | is-empty) {
@@ -2914,17 +2908,24 @@ def details-tui [row: record, s: record] {
         ])
     }
     let inner = (if ($form | is-empty) {
-        (tui preview --id plan --title $"($row.id) — what would run" {|r| task-info $r })
+        (tui split --sizes [42 1fr] [
+            (tui table --id tasks --columns [task])
+            (tui preview --id plan --from tasks --title $"($row.id) — what would run" {|r| task-info $r })
+        ])
     } else {
         (tui split --vertical --sizes [1 1fr] [
             (tui split --sizes [1fr] $form)
-            (tui preview --id plan --title $"($row.id) — what would run" {|r| task-info $r })
+            (tui split --sizes [42 1fr] [
+                (tui table --id tasks --columns [task])
+                (tui preview --id plan --from tasks --title $"($row.id) — what would run" {|r| task-info $r })
+            ])
         ])
     })
-    $row
+    [$row]
     | tui split --sizes [1fr] [$inner]
     | tui label --status "enter: run this task (form applies first) · q: back"
     | tui bind q {|_| {action: quit} }
+    | tui bind enter {|_| {action: submit, selected: []} }
     | tui run --dialog --size [100 26]
 }
 
@@ -3060,45 +3061,6 @@ def tui-main [] {
                 null
             }
         })
-        if $r.action == "details" {
-            # enter opened one task's details/form
-            $s = (settings-from-state $r)
-            let row = $r.selected | first
-            if $row.id == "iso.fstab" {
-                # the form for fstab IS the mounts picker; launch-checked
-                # runs the keep flow itself
-                launch-checked ["iso.fstab"] $s ""
-            } else {
-                let d = (details-tui $row $s)
-                if $d.action == "submit" {
-                    mut p = (prefs-load)
-                    let km = $d.keymap? | default "" | str trim
-                    if not ($km | is-empty) {
-                        $p = ($p | upsert keymap $km)
-                    }
-                    let locs = (
-                        $d.locales?
-                        | default ""
-                        | str trim
-                        | split row " "
-                        | where {|x| not ($x | is-empty) }
-                    )
-                    if not ($locs | is-empty) {
-                        $p = ($p | upsert extra-locales $locs)
-                    }
-                    prefs-save $p
-                    let typed = (
-                        $d.confirm?
-                        | default ""
-                        | str trim
-                        | str replace --regex "^/dev/" ""
-                    )
-                    launch-checked [$row.id] $s $typed
-                }
-            }
-            $rows = (rows-for $s)
-            continue
-        }
         if $r.action != "submit" {
             break
         }
@@ -3108,14 +3070,66 @@ def tui-main [] {
             $rows = (rows-for $s)
             continue
         }
+        let checked = $r.values.tasks?.checked? | default []
         let picked = $r.selected | where {|x| not ($x.id? | is-empty) }
         $s = (settings-from-state $r)
-        if ($picked | is-empty) {
+        if ($checked | is-empty) {
+            # bare enter on the table = details of the highlighted row —
+            # the focused table's own submit hands back the cursor row;
+            # checking rows (space) flips enter into the run flow below
+            let one = $r.values.tasks?.row? | default {}
+            let one = (if ($one.id? | is-empty) {
+                ($picked | get 0? | default {})
+            } else {
+                $one
+            })
+            if not ($one.id? | is-empty) {
+                if $one.id == "iso.fstab" {
+                    # the form for fstab IS the mounts picker; launch-checked
+                    # runs the keep flow itself
+                    (launch-checked
+                            ["iso.fstab"]
+                            $s
+                            ""
+                        )
+                } else {
+                    let d = (details-tui $one $s)
+                    if $d.action == "submit" {
+                        mut p = (prefs-load)
+                        let km = $d.values.keymap? | default "" | str trim
+                        if not ($km | is-empty) {
+                            $p = ($p | upsert keymap $km)
+                        }
+                        let locs = (
+                            $d.values.locales?
+                            | default ""
+                            | str trim
+                            | split row " "
+                            | where {|x| not ($x | is-empty) }
+                        )
+                        if not ($locs | is-empty) {
+                            $p = ($p | upsert extra-locales $locs)
+                        }
+                        prefs-save $p
+                        let typed = (
+                            $d.values.confirm?
+                            | default ""
+                            | str trim
+                            | str replace --regex "^/dev/" ""
+                        )
+                        (launch-checked
+                                [$one.id]
+                                $s
+                                $typed
+                            )
+                    }
+                }
+            }
             $rows = (rows-for $s)
             continue
         }
-        let ids = $picked | get id
-        let c = (confirm-tui $picked $s)
+        let ids = $checked | get id
+        let c = (confirm-tui $checked $s)
         if $c.action == "submit" and not ($c.selected | is-empty) {
             let typed = (
                 $c.values.confirm?

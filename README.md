@@ -80,15 +80,16 @@ tweaks belong in `~/.u.nuon` and the u27 dotfiles afterwards.
 
 ## Keys
 
-| key           | action                                                  |
-| ------------- | ------------------------------------------------------- |
-| `↑ ↓` / `j k` | move                                                    |
-| `space`       | pick tasks (checkbox)                                   |
-| `enter`       | confirm + run the picked tasks (or the highlighted one) |
-| `/`           | filter the list                                         |
-| `r`           | re-run every check                                      |
-| `tab`         | move between the settings fields and the list           |
-| `q`           | quit                                                    |
+| key           | action                                                                                                   |
+| ------------- | -------------------------------------------------------------------------------------------------------- |
+| `↑ ↓` / `j k` | move                                                                                                     |
+| `space`       | pick tasks (checkbox)                                                                                    |
+| `enter`       | details of the highlighted task (plan + form; runs it from there); with picked tasks: confirm + run them |
+| `x`           | run the checked tasks now (or the highlighted one)                                                       |
+| `/`           | filter the list                                                                                          |
+| `r`           | re-run every check                                                                                       |
+| `tab`         | move between the settings fields and the list                                                            |
+| `q`           | quit                                                                                                     |
 
 The fields on top — disk (ISO only), hostname, swap size (GiB), user name — drive every
 plan that depends on them. Edit one, press `enter` in it, and the list is rechecked
