@@ -738,6 +738,8 @@ def tasks-base [] {
 def base-want [] {
     [
         base
+        base-devel
+        curl
         linux
         linux-headers
         btrfs-progs
@@ -787,14 +789,14 @@ def tasks-storage [] {
             does: "btrfs mkswapfile NOCOW, chmod 600, swapon, fstab line"
             hint: ""
             check: {|ctx|
-                let p = (sp swap swapfile)
+                let p = (tgt swap swapfile)
                 let size = (int-or (q [stat -c %s $p]) 0)
                 let want = (want-gib $ctx.s.swap)
                 let nocow = ((q [lsattr -d $p]) =~ "C")
                 let active = ((q [swapon --show=NAME --noheadings] | lines | any {|l|
                     $l =~ "swapfile"
                 }))
-                let fs = (has-line (sp etc fstab) "^/swap/swapfile\\s")
+                let fs = (has-line (tgt etc fstab) "^/swap/swapfile\\s")
                 let gib = $size / 1073741824 | into int
                 if $size == $want and $nocow and $active and $fs {
                     st "done" $"($gib) GiB, NOCOW, active"
@@ -803,16 +805,17 @@ def tasks-storage [] {
                 }
             }
             plan: {|ctx|
+                let p = (tgt swap swapfile)
                 [
-                    {sh: "swapoff /swap/swapfile || true"}
-                    {sh: "rm -f /swap/swapfile"}
+                    {sh: $"swapoff ($p) || true"}
+                    {sh: $"rm -f ($p)"}
                     {
-                        sh: $"btrfs filesystem mkswapfile --size ($ctx.s.swap)G /swap/swapfile"
+                        sh: $"btrfs filesystem mkswapfile --size ($ctx.s.swap)G ($p)"
                     }
-                    {sh: "chmod 600 /swap/swapfile"}
-                    {sh: "swapon /swap/swapfile"}
+                    {sh: $"chmod 600 ($p)"}
+                    {sh: $"swapon ($p)"}
                     {
-                        append: (sp etc fstab)
+                        append: (tgt etc fstab)
                         content: "/swap/swapfile none swap defaults 0 0\n"
                         unless: "^/swap/swapfile\\s"
                     }
@@ -1130,7 +1133,12 @@ def tasks-boot [] {
                 } else {
                     [
                         {
-                            sh: $"efibootmgr --create --index 0 --disk /dev/($disk) --part ($part) --label Limine --loader '\\EFI\\BOOT\\BOOTX64.EFI' || {{ rc=\$?; echo \"NVRAM write failed rc=\$rc — fine on VM/CSM, the removable ESP path still boots\"; test \$rc -eq 2 -o \$rc -eq 5; }}"
+                            sh: ([
+                                $"efibootmgr --create --index 0 --disk /dev/($disk) --part ($part) --label Limine --loader '\\EFI\\BOOT\\BOOTX64.EFI'"
+                                "rc=$?"
+                                "if [ $rc -ne 0 ] && [ $rc -ne 2 ] && [ $rc -ne 5 ]; then exit $rc; fi"
+                                "echo \"NVRAM entry written (rc=$rc; 2=no efivarfs, 5=blocked — the removable ESP path still boots)\""
+                            ] | str join "\n")
                         }
                     ]
                 }
@@ -1191,7 +1199,7 @@ def tasks-boot [] {
 # ---------- tasks: snapshots ----------
 
 def cron-line [subvol: string, tag: string] {
-    let when = if $tag == "weekly" { "0 * * 0" } else { "0 * * * *" }
+    let when = if $tag == "weekly" { "0 0 * * 0" } else { "0 * * * *" }
     $"($when) nu /usr/local/bin/snapshot.nu ($subvol) ($tag) o+e>> /var/log/snapshot.log"
 }
 
@@ -1813,7 +1821,7 @@ def tasks-iso [] {
                         sh: $"mount -o noatime,compress=zstd:1,subvol=/@ ($dev) /mnt"
                     }
                     {
-                        sh: "mkdir -p /mnt/{boot,g,m,o,c,x,db,home,var/log,.snapshots,swap,n}"
+                        sh: "mkdir -p /mnt/{boot,g,m,o,c,x,z,db,home,var/log,.snapshots,swap,n}"
                     }
                     {
                         sh: $"mount -o noatime,compress=zstd:1,subvol=/@home ($dev) /mnt/home"
@@ -1922,7 +1930,10 @@ def tasks-iso [] {
             }
             plan: {|_|
                 let want = (base-want)
-                let all = $want ++ [limine efibootmgr] | uniq
+                let fw = if ("/run/alx/firmware.nuon" | path exists) {
+                    open "/run/alx/firmware.nuon" | get pkgs? | default []
+                } else { [] }
+                let all = $want ++ $fw ++ [limine efibootmgr] | uniq
                 [
                     {sh: $"pacstrap -K /mnt ($all | str join ' ')"}
                 ]
@@ -2039,8 +2050,16 @@ def tasks [] {
         (tasks-base) ++ (tasks-storage) ++ (tasks-boot) ++ (tasks-snapshots) ++ (tasks-mirrors) ++ (tasks-mdrv)
     )
     if (in-iso) {
-        # dedicated ISO tasks; the ones superseded by them disappear
-        $all = ($all ++ (tasks-iso))
+        # dedicated ISO tasks run FIRST (they build the target), the
+        # post-install tasks chroot into it after pacstrap, and the
+        # passwd/sshd/finish trio runs at the very end
+        let iso = (tasks-iso)
+        let early = (
+            $iso
+            | where {|t| $t.id not-in ["iso.passwd", "iso.sshd", "iso.finish"] }
+        )
+        let late = $iso | where {|t| $t.id in ["iso.passwd", "iso.sshd", "iso.finish"] }
+        $all = ($early ++ $all ++ $late)
         $all = (
             $all
             | where {|t| not ($t.id in ["base.pkgs", "base.passwd", "storage.fstab"]) }

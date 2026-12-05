@@ -34,7 +34,12 @@ if ! command -v nu >/dev/null 2>&1; then
 	}
 fi
 
+# The TUI needs a real terminal on stdin. Under `curl … | sh` stdin is the
+# script pipe (already consumed), so re-attach it to the controlling tty —
+# otherwise key presses leak to the outer shell and the TUI never sees them.
 if [ "$(id -u)" -eq 0 ]; then
-	exec nu "$cache/alx.nu"
+	if [ -t 0 ] || [ -r /dev/tty ]; then exec nu "$cache/alx.nu" "$@" < /dev/tty
+	else echo "alx: no terminal attached — run alx from a real console." >&2; exit 1; fi
 fi
-exec sudo nu "$cache/alx.nu"
+if [ -t 0 ] || [ -r /dev/tty ]; then exec sudo nu "$cache/alx.nu" "$@" < /dev/tty
+else echo "alx: no terminal attached — run alx from a real console." >&2; exit 1; fi

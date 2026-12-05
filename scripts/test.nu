@@ -240,7 +240,7 @@ expect "iso.mount home compress" (
 expect "iso.mount ESP" ("mount /dev/sda1 /mnt/boot" in $mount_cmds) true
 expect "iso.mount nocow db" ("chattr +C /mnt/db" in $mount_cmds) true
 expect "iso.mount mkdir includes n" (
-    $mount_cmds | any {|c| $c == "mkdir -p /mnt/{boot,g,m,o,c,x,db,home,var/log,.snapshots,swap,n}" }
+    $mount_cmds | any {|c| $c == "mkdir -p /mnt/{boot,g,m,o,c,x,z,db,home,var/log,.snapshots,swap,n}" }
 ) true
 
 let strap = do (tasks-iso | where id == "iso.pacstrap" | get 0.plan) $ctx | get 0.sh
