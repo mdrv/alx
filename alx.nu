@@ -1,23 +1,24 @@
 #!/usr/bin/env nu
-# alx.nu — Arch Linux post-install checklist (mdrv), Nushell TUI edition.
+# alx.nu — Arch Linux install + post-install checklist (mdrv), Nushell TUI edition.
 #
-# Runs inside the freshly installed system (first boot, or arch-chroot from
-# the ISO) and answers one question per task: is it already done? Status is
-# never stored — every task carries a `check` closure that inspects the live
-# system, so the same file shows the truth on any machine at any time.
+# One tool for BOTH phases. From the Arch ISO (detected via /run/archiso, an
+# overlay root, or archiso boot params) it drives the whole install: preflight
+# gates, partitioning, mkfs, subvolumes, mounts, swap, pacstrap, fstab, chroot
+# config and Limine — every task with a real `check`, so an interrupted run
+# resumes where it stopped. On the installed system it is the post-install
+# checklist it always was; the same task definitions serve both stages.
 #
-#   nu alx.nu              the TUI (as root: sudo nu alx.nu)
-#   nu alx.nu --check      one-shot status table, no TUI
-#   nu alx.nu --plan id    print what `apply` would do for one task
-#   nu alx.nu --run id     internal: execute one task's plan (the TUI spawns this detached)
+#   nu alx.nu                  the TUI (as root: sudo nu alx.nu)
+#   nu alx.nu --check          one-shot status table, no TUI
+#   nu alx.nu --plan id        print what `apply` would do for one task
+#   nu alx.nu --run id         internal: execute one task's plan (detached)
+#   nu alx.nu --run-seq a,b,c  internal: run tasks in order, stop on first failure
 #
 # Task kinds: `apply` (check + plan) and `manual` (check only — the preview
-# tells you what to do by hand, e.g. /etc/fstab). Settings (hostname, swap
-# size, user) are textbox widgets in the TUI and travel with every plan.
-#
-# The ISO phase (partitioning, mkfs, subvolumes, pacstrap, genfstab) stays
-# in archlinux.md on purpose: disk-wide one-shots with per-machine variables
-# do not belong in a check/apply loop.
+# tells you what to do by hand). Settings (hostname, swap size, user, and on
+# the ISO the disk to wipe) are textbox widgets in the TUI and travel with
+# every plan. From the ISO, target paths resolve under /mnt and target
+# commands run through arch-chroot.
 
 const SELF = (path self)
 const U27_DIST = 'https://github.com/mdrv/u27-dist/releases/latest/download/u27.tar.gz'
@@ -236,8 +237,166 @@ def make-ctx [s: record] {
     {
         s: $s
         arch: (arch)
-        pkgs: (q [pacman -Qq] | lines)
+        pkgs: (pkg-list)
     }
+}
+
+# ---------- stage: ISO vs installed system ----------
+
+# raw markers for the stage decision — a record so tests can fake them
+def stage-markers [] {
+    {
+        run_archiso: ("/run/archiso" | path exists)
+        fstype: (q [findmnt -no FSTYPE /])
+        cmdline: (read-file "/proc/cmdline")
+    }
+}
+
+# "iso" when any strong live-medium marker hits, "booted" otherwise
+def detect-stage [m: record] {
+    let iso = $m.run_archiso or ($m.fstype == "overlay") or ($m.cmdline =~ "archisolabel=|archisosearchuuid=")
+    if $iso { "iso" } else { "booted" }
+}
+
+def stage [] {
+    detect-stage (stage-markers)
+}
+
+def in-iso [] {
+    (stage) == "iso"
+}
+
+# target paths resolve under /mnt when running from the ISO
+def tgt [...parts: string] {
+    if (in-iso) {
+        "/mnt" | path join ...$parts
+    } else {
+        sp ...$parts
+    }
+}
+
+# package list of the TARGET — through --sysroot from the ISO
+def pkg-list [] {
+    if (in-iso) {
+        q [pacman --sysroot /mnt -Qq] | lines
+    } else {
+        q [pacman -Qq] | lines
+    }
+}
+
+# ---------- small pure helpers (unit-tested in scripts/test.nu) ----------
+
+# partition node: nvme/mmcblk/md take pN, plain disks take N
+def part-path [disk: string, n: int] {
+    let d = $disk | str replace --regex "^/dev/" ""
+    if $d =~ "(nvme|mmcblk|md)" {
+        $"/dev/($d)p($n)"
+    } else {
+        $"/dev/($d)($n)"
+    }
+}
+
+# linux-firmware vendor-id -> subpackages (the §6a table, single source)
+def fw-map [ids: list<string>] {
+    mut got = []
+    for id in $ids {
+        let v = $id | str substring 0..<4
+        let add = match $v {
+            "1002" => [linux-firmware-amdgpu linux-firmware-amd]
+            "10de" => [linux-firmware-nvidia]
+            "8086" => [linux-firmware-intel]
+            "14c3" => [linux-firmware-mediatek]
+            "168c" => [linux-firmware-atheros]
+            "10ec" => [linux-firmware-realtek]
+            "14e4" => [linux-firmware-broadcom]
+            _ => []
+        }
+        $got = ($got ++ $add)
+    }
+    $got | uniq
+}
+
+# vendor-ids of present hardware (PCI vga/3d/net/audio + USB devices)
+def fw-ids [] {
+    let pci = (q [lspci -nn] | lines | where {|l|
+        $l =~ "VGA|3D controller|Network controller|Ethernet controller|Audio device"
+    })
+    let usb = q [lsusb] | lines
+    ($pci ++ $usb)
+    | each {|l|
+        $l | parse -r '\[(?P<id>[0-9a-f]{4}):[0-9a-f]{4}\]' | get 0?.id? | default ""
+    }
+    | where {|x| not ($x | is-empty) }
+}
+
+# seconds the local clock is BEHIND an HTTP Date header (negative = ahead)
+def date-skew [local_s: int, http_date: string] {
+    # GNU date does both conversions — nushell 0.117 datetime→epoch is unreliable
+    let remote_s = q [date -d $http_date "+%s"] | into int
+    $local_s - $remote_s
+}
+
+# local clock vs a mirror's Date header, in seconds; null = no network
+def clock-skew [] {
+    let local = q [date "+%s"] | into int
+    let hdr = (q [curl -fsSI --max-time 8 https://mdrv.github.io] | lines | where {|l|
+        $l =~ "(?i)^date:"
+    } | get 0? | default "")
+    if ($hdr | is-empty) {
+        null
+    } else {
+        date-skew $local ($hdr | str replace --regex "(?i)^date:\\s*" "")
+    }
+}
+
+# is a shadow entry password-SET? (a hash is present and not ! or *)
+def pw-set [shadow_path: string, name: string] {
+    let line = (
+        file-lines $shadow_path
+        | where {|l| $l =~ $"^($name):" }
+        | get 0?
+        | default ""
+    )
+    if ($line | is-empty) {
+        false
+    } else {
+        let h = $line | split row ":" | get 1? | default ""
+        (($h | str length) > 2) and (not ($h =~ "^[!*]"))
+    }
+}
+
+# groups a user belongs to, parsed from passwd+group (works against any root)
+def user-groups [passwd_path: string, group_path: string, user: string] {
+    let pl = (
+        file-lines $passwd_path
+        | where {|l| $l =~ $"^($user):" }
+        | get 0?
+        | default ""
+    )
+    if ($pl | is-empty) {
+        []
+    } else {
+        let gid = $pl | split row ":" | get 3? | default ""
+        file-lines $group_path
+        | where {|g|
+            let f = $g | split row ":"
+            (($f | length) > 3) and (($f.2 == $gid) or (($f.3 | split row ",") | any {|m| $m == $user }))
+        }
+        | each {|g| $g | split row ":" | get 0 }
+    }
+}
+
+# passwords travel in this 0600 tmpfs file (user:pass lines for chpasswd)
+def pass-file [] {
+    "/run/alx/passwd.txt"
+}
+
+# dry-run bookkeeping: append the would-be command to ALX_DRY_LOG
+def record-dry [log: string, line: string] {
+    if not ($log | is-empty) {
+        ($line + "\n") | save --append --raw $log
+    }
+    {exit_code: 0, stdout: "", stderr: ""}
 }
 
 # ---------- tasks: base ----------
@@ -272,18 +431,15 @@ def tasks-base [] {
         {
             id: "base.hostname"
             group: "base"
-            task: "hostname + /etc/hosts"
+            task: "hostname"
             kind: "apply"
             arch: "any"
-            does: "write /etc/hostname and the 127.0.0.1 line of /etc/hosts"
+            does: "write /etc/hostname (/etc/hosts ships with the filesystem package)"
             hint: ""
             check: {|ctx|
-                let now = (read-file (sp etc hostname))
-                let hosts_ok = (has-line (sp etc hosts) $'127\.0\.0\.1\s+($ctx.s.hostname)$')
-                if $now == $ctx.s.hostname and $hosts_ok {
+                let now = (read-file (tgt etc hostname))
+                if $now == $ctx.s.hostname {
                     st "done" $ctx.s.hostname
-                } else if $now == $ctx.s.hostname {
-                    st "partial" "hosts entry missing"
                 } else {
                     st "todo" $"is '($now)' — want '($ctx.s.hostname)'"
                 }
@@ -291,12 +447,8 @@ def tasks-base [] {
             plan: {|ctx|
                 [
                     {
-                        write: (sp etc hostname)
+                        write: (tgt etc hostname)
                         content: $"($ctx.s.hostname)\n"
-                    }
-                    {
-                        write: (sp etc hosts)
-                        content: $"127.0.0.1\tlocalhost\n::1\t\tlocalhost\n127.0.0.1\t($ctx.s.hostname)\n"
                     }
                 ]
             }
@@ -312,7 +464,7 @@ def tasks-base [] {
             check: {|_|
                 let now = (q [
                     readlink
-                    (sp etc localtime)
+                    (tgt etc localtime)
                 ])
                 if $now == "/usr/share/zoneinfo/Asia/Jakarta" {
                     st "done" "Asia/Jakarta"
@@ -323,9 +475,9 @@ def tasks-base [] {
             plan: {|_|
                 [
                     {
-                        sh: $"ln -sf /usr/share/zoneinfo/Asia/Jakarta (sp etc localtime)"
+                        sh: $"ln -sf /usr/share/zoneinfo/Asia/Jakarta (tgt etc localtime)"
                     }
-                    {sh: "hwclock --systohc"}
+                    {ch: "hwclock --systohc"}
                 ]
             }
         }
@@ -338,10 +490,10 @@ def tasks-base [] {
             does: "enable both locales, LANG=en_US.UTF-8, locale-gen"
             hint: ""
             check: {|_|
-                let gen = (sp etc locale.gen)
+                let gen = (tgt etc locale.gen)
                 let en = (has-line $gen "^en_US.UTF-8 UTF-8")
                 let ja = (has-line $gen "^ja_JP.UTF-8 UTF-8")
-                let conf = (read-file (sp etc locale.conf))
+                let conf = (read-file (tgt etc locale.conf))
                 if $en and $ja and ($conf =~ "LANG=en_US.UTF-8") {
                     st "done" "en_US.UTF-8 + ja_JP.UTF-8"
                 } else {
@@ -351,20 +503,20 @@ def tasks-base [] {
             plan: {|_|
                 [
                     {
-                        append: (sp etc locale.gen)
+                        append: (tgt etc locale.gen)
                         content: "en_US.UTF-8 UTF-8\n"
                         unless: "^en_US.UTF-8 UTF-8"
                     }
                     {
-                        append: (sp etc locale.gen)
+                        append: (tgt etc locale.gen)
                         content: "ja_JP.UTF-8 UTF-8\n"
                         unless: "^ja_JP.UTF-8 UTF-8"
                     }
                     {
-                        write: (sp etc locale.conf)
+                        write: (tgt etc locale.conf)
                         content: "LANG=en_US.UTF-8\n"
                     }
-                    {sh: "locale-gen"}
+                    {ch: "locale-gen"}
                 ]
             }
         }
@@ -377,7 +529,7 @@ def tasks-base [] {
             does: "write /etc/vconsole.conf"
             hint: ""
             check: {|_|
-                if (has-line (sp etc vconsole.conf) "^KEYMAP=us") {
+                if (has-line (tgt etc vconsole.conf) "^KEYMAP=us") {
                     st "done" "us"
                 } else {
                     st "todo" "missing"
@@ -386,7 +538,7 @@ def tasks-base [] {
             plan: {|_|
                 [
                     {
-                        write: (sp etc vconsole.conf)
+                        write: (tgt etc vconsole.conf)
                         content: "KEYMAP=us\n"
                     }
                 ]
@@ -401,7 +553,11 @@ def tasks-base [] {
             does: "useradd -m with wheel,realtime,uucp,systemd-journal; add missing groups"
             hint: ""
             check: {|ctx|
-                let groups = q [id -Gn $ctx.s.user] | split row " "
+                let groups = ((user-groups
+                    (tgt etc passwd)
+                    (tgt etc group)
+                    $ctx.s.user
+                ))
                 if ($groups | is-empty) {
                     st "todo" $"user ($ctx.s.user) missing"
                 } else {
@@ -415,11 +571,11 @@ def tasks-base [] {
             }
             plan: {|ctx|
                 let u = $ctx.s.user
-                let groups = q [id -Gn $u] | split row " "
+                let groups = (user-groups (tgt etc passwd) (tgt etc group) $u)
                 if ($groups | is-empty) {
                     [
                         {
-                            sh: $"useradd -m -G wheel,realtime,uucp,systemd-journal ($u)"
+                            ch: $"useradd -m -G wheel,realtime,uucp,systemd-journal ($u)"
                         }
                     ]
                 } else {
@@ -428,7 +584,7 @@ def tasks-base [] {
                         []
                     } else {
                         [
-                            {sh: $"usermod -aG ($miss | str join ',') ($u)"}
+                            {ch: $"usermod -aG ($miss | str join ',') ($u)"}
                         ]
                     }
                 }
@@ -443,14 +599,18 @@ def tasks-base [] {
             does: ""
             hint: "Passwords are typed by hand, never scripted:\n  passwd\n  passwd <user>"
             check: {|ctx|
-                let r = q [passwd -S root] | split row " "
-                let u = q [passwd -S $ctx.s.user] | split row " "
-                let rp = (($r | length) > 1) and ($r.1 == "P")
-                let up = (($u | length) > 1) and ($u.1 == "P")
-                if $rp and $up {
-                    st "done" "root + user"
+                if (in-iso) {
+                    st "partial" "ISO stage: iso.passwd handles this"
                 } else {
-                    st "todo" $"root=($rp) user=($up)"
+                    let r = q [passwd -S root] | split row " "
+                    let u = q [passwd -S $ctx.s.user] | split row " "
+                    let rp = (($r | length) > 1) and ($r.1 == "P")
+                    let up = (($u | length) > 1) and ($u.1 == "P")
+                    if $rp and $up {
+                        st "done" "root + user"
+                    } else {
+                        st "todo" $"root=($rp) user=($up)"
+                    }
                 }
             }
             plan: {|_| [] }
@@ -464,7 +624,7 @@ def tasks-base [] {
             does: "uncomment %wheel ALL=(ALL:ALL) ALL, visudo -c"
             hint: ""
             check: {|_|
-                if (has-line (sp etc sudoers) '^%wheel ALL=\(ALL:ALL\) ALL') {
+                if (has-line (tgt etc sudoers) '^%wheel ALL=\(ALL:ALL\) ALL') {
                     st "done" "enabled"
                 } else {
                     st "todo" "commented out"
@@ -472,8 +632,8 @@ def tasks-base [] {
             }
             plan: {|_|
                 [
-                    {sh: $"sed -i 's/^#%wheel/%wheel/' (sp etc sudoers)"}
-                    {sh: "visudo -c"}
+                    {sh: $"sed -i 's/^#%wheel/%wheel/' (tgt etc sudoers)"}
+                    {ch: "visudo -c"}
                 ]
             }
         }
@@ -486,17 +646,25 @@ def tasks-base [] {
             does: "install + systemctl enable NetworkManager"
             hint: ""
             check: {|ctx|
-                let en = (q [systemctl is-enabled NetworkManager])
-                if (has-pkg $ctx.pkgs networkmanager) and $en == "enabled" {
+                let want = (
+                    (tgt
+                        etc
+                        systemd
+                        system
+                        multi-user.target.wants
+                        NetworkManager.service
+                    )
+                )
+                if (has-pkg $ctx.pkgs networkmanager) and ($want | path exists) {
                     st "done" "enabled"
                 } else {
-                    st "todo" $"enabled=($en)"
+                    st "todo" $"enabled=(($want | path exists))"
                 }
             }
             plan: {|_|
                 [
-                    {sh: "pacman -S --needed --noconfirm networkmanager"}
-                    {sh: "systemctl enable NetworkManager"}
+                    {ch: "pacman -S --needed --noconfirm networkmanager"}
+                    {ch: "systemctl enable NetworkManager"}
                 ]
             }
         }
@@ -524,7 +692,7 @@ def tasks-base [] {
             task: "base packages"
             kind: "apply"
             arch: "any"
-            does: "pacman -S --needed base linux linux-firmware linux-headers btrfs-progs sudo vim networkmanager <ucode>"
+            does: "pacman -S --needed base linux linux-headers btrfs-progs sudo vim neovim nushell git fzf ripgrep yazi fastfetch unison openssh autossh realtime-privileges wireless-regdb networkmanager <ucode>"
             hint: ""
             check: {|ctx|
                 let miss = (missing-pkgs $ctx.pkgs (base-want))
@@ -571,14 +739,26 @@ def base-want [] {
     [
         base
         linux
-        linux-firmware
         linux-headers
         btrfs-progs
         sudo
         vim
+        neovim
+        nushell
+        git
+        fzf
+        ripgrep
+        yazi
+        fastfetch
+        unison
+        openssh
+        autossh
+        realtime-privileges
+        wireless-regdb
         networkmanager
         (ucode)
     ]
+    | where {|p| not ($p | is-empty) }
 }
 
 # ---------- tasks: storage ----------
@@ -604,7 +784,7 @@ def tasks-storage [] {
             task: "swapfile NOCOW @swap"
             kind: "apply"
             arch: "any"
-            does: "truncate + chattr +C, dd, mkswap, swapon, fstab line"
+            does: "btrfs mkswapfile NOCOW, chmod 600, swapon, fstab line"
             hint: ""
             check: {|ctx|
                 let p = (sp swap swapfile)
@@ -623,43 +803,20 @@ def tasks-storage [] {
                 }
             }
             plan: {|ctx|
-                let p = (sp swap swapfile)
-                let size = (int-or (q [stat -c %s $p]) 0)
-                let want = (want-gib $ctx.s.swap)
-                let nocow = ((q [lsattr -d $p]) =~ "C")
-                let mib = ($ctx.s.swap * 1024)
-                mut steps = []
-                if $size != $want or not $nocow {
-                    $steps = ($steps ++ [
-                        {sh: "swapoff /swap/swapfile || true"}
-                        {sh: "truncate -s 0 /swap/swapfile"}
-                        {sh: "chattr +C /swap/swapfile"}
-                        {sh: $"dd if=/dev/zero of=/swap/swapfile bs=1M count=($mib) status=progress"}
-                        {sh: "chmod 600 /swap/swapfile"}
-                        {sh: "mkswap /swap/swapfile"}
-                        {sh: "swapon /swap/swapfile"}
-                    ])
-                } else {
-                    if not ((q [swapon --show=NAME --noheadings] | lines | any {|l|
-                        $l =~ "swapfile"
-                    })) {
-                        $steps = ($steps ++ [
-                            {sh: "swapon /swap/swapfile"}
-                        ])
+                [
+                    {sh: "swapoff /swap/swapfile || true"}
+                    {sh: "rm -f /swap/swapfile"}
+                    {
+                        sh: $"btrfs filesystem mkswapfile --size ($ctx.s.swap)G /swap/swapfile"
                     }
-                }
-                if not (has-line (sp etc fstab) "^/swap/swapfile\\s") {
-                    $steps = (
-                        $steps ++ [
-                            {
-                                append: (sp etc fstab)
-                                content: "/swap/swapfile none swap defaults 0 0\n"
-                                unless: "^/swap/swapfile\\s"
-                            }
-                        ]
-                    )
-                }
-                $steps
+                    {sh: "chmod 600 /swap/swapfile"}
+                    {sh: "swapon /swap/swapfile"}
+                    {
+                        append: (sp etc fstab)
+                        content: "/swap/swapfile none swap defaults 0 0\n"
+                        unless: "^/swap/swapfile\\s"
+                    }
+                ]
             }
         }
         {
@@ -669,39 +826,13 @@ def tasks-storage [] {
             kind: "manual"
             arch: "any"
             does: ""
-            hint: "By hand, it is the one file worth reading before reboot. From the ISO side:\n  genfstab -U /mnt >> /mnt/fstab\n  echo '/swap/swapfile none swap defaults 0 0' >> /mnt/fstab\nThen add the @z line (UUID from blkid):\n  UUID=<uuid> /z btrfs noatime,compress=zstd:1,subvol=@z 0 0\nAnd, when the external SSD is permanent, its bind mount under /n."
+            hint: "By hand, it is the one file worth reading before reboot. From the ISO side alx writes it (iso.fstab). By hand:\n  genfstab -U /mnt > /mnt/etc/fstab   (overwrite — >> duplicates)\n  echo '/swap/swapfile none swap defaults 0 0' >> /mnt/etc/fstab\nThen add the @z line (UUID from blkid):\n  UUID=<uuid> /z btrfs noatime,compress=zstd:1,subvol=@z 0 0\nAnd, when the external SSD is permanent, its bind mount under /n."
             check: {|_|
-                let lines = (file-lines (sp etc fstab) | where {|l|
-                    not ($l =~ "^\\s*(#|$)")
-                })
-                if ($lines | is-empty) {
-                    st "todo" "empty or missing"
+                let why = (fstab-gaps)
+                if ($why | is-empty) {
+                    st "done" "12 subvols + ESP + swapfile"
                 } else {
-                    let miss = ($SUBVOLS | where {|s|
-                        not ($lines | any {|l|
-                            $l =~ ("subvol=/?" + $s + "(,|\\s|$)")
-                        })
-                    })
-                    let esp = ($lines | any {|l|
-                        ($l =~ "vfat") and ($l =~ "/boot|/efi")
-                    })
-                    let swap = ($lines | any {|l|
-                        $l =~ "swapfile"
-                    })
-                    mut why = []
-                    if not ($miss | is-empty) {
-                        $why = ($why ++ [
-                            ($miss | str join " ")
-                        ])
-                    }
-                    if not $esp { $why = ($why ++ ["ESP"]) }
-                    if not $swap { $why = ($why ++ ["swapfile"]) }
-                    if ($why | is-empty) {
-                        st "done" $"($lines | length) entries, all present"
-                    } else {
-                        let m = $why | str join ", "
-                        st "partial" $"missing: ($m)"
-                    }
+                    st "partial" $"missing: ($why | str join ', ')"
                 }
             }
             plan: {|_| [] }
@@ -715,7 +846,7 @@ def tasks-storage [] {
             does: ""
             hint: "Edit fstab, then for each changed mount:\n  systemctl daemon-reload && mount -o remount /<path>\ncompress=zstd:1 applies to data written AFTER the mount."
             check: {|_|
-                let lines = (file-lines (sp etc fstab) | where {|l|
+                let lines = (file-lines (tgt etc fstab) | where {|l|
                     not ($l =~ "^\\s*(#|$)")
                 })
                 let compressed = [
@@ -768,12 +899,12 @@ def tasks-storage [] {
             does: "mkdir -p /db; chattr +C /db"
             hint: ""
             check: {|_|
-                if not ((sp db) | path exists) {
+                if not ((tgt db) | path exists) {
                     st "todo" "/db missing"
                 } else if (q [
                     lsattr
                     -d
-                    (sp db)
+                    (tgt db)
                 ]) =~ "C" {
                     st "done" "NOCOW"
                 } else {
@@ -782,8 +913,8 @@ def tasks-storage [] {
             }
             plan: {|_|
                 [
-                    {sh: "mkdir -p /db"}
-                    {sh: "chattr +C /db"}
+                    {ch: "mkdir -p /db"}
+                    {ch: "chattr +C /db"}
                 ]
             }
         }
@@ -796,7 +927,7 @@ def tasks-storage [] {
             does: "create @z from the top-level subvolume, fstab line, mount /z"
             hint: "If /z already exists as a plain directory with data, move it by hand:\n  mkdir /tmp/z-old && mv /z/* /tmp/z-old/  (then apply, then move back)"
             check: {|_|
-                let p = (sp z)
+                let p = (tgt z)
                 let opts = (q [findmnt -no OPTIONS $p])
                 if ($opts =~ "subvol=/@z") {
                     st "done" "subvol=@z mounted"
@@ -807,20 +938,36 @@ def tasks-storage [] {
                 }
             }
             plan: {|_|
-                let p = (sp z)
+                let p = (tgt z)
                 if ($p | path exists) {
                     []
                 } else {
+                    let rootsrc = (
+                        if (in-iso) {
+                            q [findmnt -no SOURCE /mnt]
+                        } else {
+                            q [findmnt -no SOURCE /]
+                        }
+                    )
+                    let fsuuid = (
+                        if (in-iso) {
+                            q [findmnt -no UUID /mnt]
+                        } else {
+                            q [findmnt -no UUID /]
+                        }
+                    )
                     [
                         {
-                            sh: 'top=/run/alx-top; mkdir -p "$top" && mount -o subvol=/ "$(findmnt -no SOURCE /)" "$top" && btrfs subvolume create "$top/@z" && umount "$top" && rmdir "$top"'
+                            ch: (
+                                'top=/run/alx-top; mkdir -p "$top" && mount -o subvol=/ "' + $rootsrc + '" "$top" && btrfs subvolume create "$top/@z" && umount "$top" && rmdir "$top"'
+                            )
                         }
                         {
-                            append: (sp etc fstab)
-                            content: $"UUID=(q [findmnt -no UUID /]) /z btrfs noatime,compress=zstd:1,subvol=@z 0 0\n"
+                            append: (tgt etc fstab)
+                            content: $"UUID=($fsuuid) /z btrfs noatime,compress=zstd:1,subvol=@z 0 0\n"
                             unless: "subvol=/@z"
                         }
-                        {sh: "mkdir -p /z && mount /z"}
+                        {ch: "mkdir -p /z && mount /z"}
                     ]
                 }
             }
@@ -836,7 +983,7 @@ def tasks-storage [] {
             check: {|ctx|
                 let want = $"($ctx.s.user):($ctx.s.user)"
                 let bad = ($DATA_ROOTS | each {|r|
-                    let p = (sp $r)
+                    let p = (tgt $r)
                     if not ($p | path exists) {
                         $"/($r): missing"
                     } else {
@@ -857,19 +1004,19 @@ def tasks-storage [] {
             plan: {|ctx|
                 let u = $ctx.s.user
                 let dirs = ($DATA_ROOTS | where {|r|
-                    (sp $r) | path exists
+                    (tgt $r) | path exists
                 })
                 mut steps = []
-                if not ((sp n) | path exists) {
+                if not ((tgt n) | path exists) {
                     $steps = ($steps ++ [
-                        {sh: "mkdir -p /n"}
-                        {sh: $"chown ($u):($u) /n"}
+                        {ch: "mkdir -p /n"}
+                        {ch: $"chown ($u):($u) /n"}
                     ])
                 }
                 let mounted_n = not ((q [
                     findmnt
                     -n
-                    (sp n)
+                    (tgt n)
                 ]) | is-empty)
                 let rec = ($dirs | where {|r|
                     $r != "n" or not $mounted_n
@@ -877,12 +1024,12 @@ def tasks-storage [] {
                 if not ($rec | is-empty) {
                     let list = $rec | each {|r| $"/($r)" } | str join " "
                     $steps = ($steps ++ [
-                        {sh: $"chown -R ($u):($u) ($list)"}
+                        {ch: $"chown -R ($u):($u) ($list)"}
                     ])
                 }
                 if $mounted_n {
                     $steps = ($steps ++ [
-                        {sh: $"chown ($u):($u) /n"}
+                        {ch: $"chown ($u):($u) /n"}
                     ])
                 }
                 $steps
@@ -904,17 +1051,27 @@ def tasks-boot [] {
             does: "pacman -S limine efibootmgr; install BOOTX64.EFI"
             hint: ""
             check: {|ctx|
-                if (has-pkg $ctx.pkgs limine) and (has-pkg $ctx.pkgs efibootmgr) and ((sp boot EFI BOOT BOOTX64.EFI) | path exists) {
+                let hook = (tgt etc pacman.d hooks 99-limine-esp.hook)
+                if (has-pkg $ctx.pkgs limine) and (has-pkg $ctx.pkgs efibootmgr) and ((tgt boot EFI BOOT BOOTX64.EFI) | path exists) and ($hook | path exists) {
                     st "done" "installed + on ESP"
                 } else {
-                    st "todo" $"limine=(has-pkg $ctx.pkgs limine) efi-bin=((sp boot EFI BOOT BOOTX64.EFI) | path exists)"
+                    st "todo" $"limine=(has-pkg $ctx.pkgs limine) efi-bin=((tgt boot EFI BOOT BOOTX64.EFI) | path exists) hook=(($hook | is-empty) or (not ($hook | path exists)))"
                 }
             }
             plan: {|_|
                 [
-                    {sh: "pacman -S --needed --noconfirm limine efibootmgr"}
+                    {ch: "pacman -S --needed --noconfirm limine efibootmgr"}
                     {
-                        sh: "install -Dm644 /usr/share/limine/BOOTX64.EFI /boot/EFI/BOOT/BOOTX64.EFI"
+                        write: ((tgt
+                            etc
+                            pacman.d
+                            hooks
+                            99-limine-esp.hook
+                        ))
+                        content: "[Trigger]\nOperation = Install\nOperation = Upgrade\nType = Path\nTarget = usr/share/limine/BOOTX64.EFI\n\n[Action]\nDescription = Sync Limine binary to the ESP\nWhen = PostTransaction\nExec = /usr/bin/install -Dm644 /usr/share/limine/BOOTX64.EFI /boot/EFI/BOOT/BOOTX64.EFI\n"
+                    }
+                    {
+                        ch: "install -Dm644 /usr/share/limine/BOOTX64.EFI /boot/EFI/BOOT/BOOTX64.EFI"
                     }
                 ]
             }
@@ -930,15 +1087,42 @@ def tasks-boot [] {
             check: {|_|
                 let out = (q [efibootmgr])
                 if ($out | is-empty) {
-                    st "partial" "efibootmgr unavailable here (chroot without efivarfs, or legacy boot)"
-                } else if $out =~ "Limine" {
-                    st "done" "entry present"
+                    st "partial" "efibootmgr unavailable here (no efivarfs, VM, or legacy boot)"
                 } else {
-                    st "todo" "no Limine entry"
+                    let num = (
+                        $out
+                        | lines
+                        | where {|l| $l =~ "Boot.* Limine" }
+                        | get 0?
+                        | default ""
+                        | str replace --regex "^Boot(\\w+).*" "$1"
+                    )
+                    let order = (
+                        $out
+                        | lines
+                        | where {|l| $l =~ "^BootOrder:" }
+                        | get 0?
+                        | default ""
+                        | str replace --regex "^BootOrder: " ""
+                    )
+                    let first = (
+                        $order
+                        | split row ","
+                        | get 0?
+                        | default ""
+                    )
+                    if ($num | is-empty) {
+                        st "todo" "no Limine entry"
+                    } else if $first == $num {
+                        st "done" $"Boot($num) is first in BootOrder"
+                    } else {
+                        st "partial" $"Boot($num) exists but BootOrder starts with ($first) — firmware/Windows may have rewritten it"
+                    }
                 }
             }
             plan: {|_|
-                let src = (q [findmnt -no SOURCE /boot])
+                let bootdir = (if (in-iso) { "/mnt/boot" } else { "/boot" })
+                let src = (q [findmnt -no SOURCE $bootdir])
                 let disk = (q [lsblk -no PKNAME $src])
                 let part = (q [lsblk -no PARTN $src])
                 if ($disk | is-empty) {
@@ -946,7 +1130,7 @@ def tasks-boot [] {
                 } else {
                     [
                         {
-                            sh: $"efibootmgr --create --disk /dev/($disk) --part ($part) --label Limine --loader '\\EFI\\BOOT\\BOOTX64.EFI'"
+                            sh: $"efibootmgr --create --index 0 --disk /dev/($disk) --part ($part) --label Limine --loader '\\EFI\\BOOT\\BOOTX64.EFI' || {{ rc=\$?; echo \"NVRAM write failed rc=\$rc — fine on VM/CSM, the removable ESP path still boots\"; test \$rc -eq 2 -o \$rc -eq 5; }}"
                         }
                     ]
                 }
@@ -955,27 +1139,29 @@ def tasks-boot [] {
         {
             id: "boot.limine-conf"
             group: "boot"
-            task: "limine.conf (ucode first)"
+            task: "limine.conf (one entry)"
             kind: "apply"
             arch: "x86_64"
-            does: "write limine.conf with the root UUID and the ucode module first"
+            does: "write /boot/limine.conf: one entry, root=UUID, subvol=@; ucode rides in the initramfs"
             hint: ""
             check: {|_|
-                let f = (sp boot limine.conf)
-                if (has-line $f "rootflags=subvol=@") and (has-line $f "boot\\(\\):/initramfs-linux\\.img") {
-                    st "done" "present"
+                let f = (tgt boot limine.conf)
+                let img = tgt boot initramfs-linux.img | path exists
+                if (has-line $f "rootflags=subvol=@") and (has-line $f "boot\\(\\):/initramfs-linux\\.img") and (not (has-line $f "fallback")) and $img {
+                    st "done" "one entry, rootflags=@, image present"
                 } else {
                     st "todo" "missing or incomplete"
                 }
             }
             plan: {|_|
+                let rootdev = (if (in-iso) { "/mnt" } else { "/" })
                 let uuid = (q [
                     blkid
                     -s
                     UUID
                     -o
                     value
-                    (q [findmnt -no SOURCE /])
+                    (q [findmnt -no SOURCE $rootdev])
                 ])
                 let entry = [
                     "timeout: 1"
@@ -985,50 +1171,17 @@ def tasks-boot [] {
                     "    protocol: linux"
                     "    path: boot():/vmlinuz-linux"
                     $"    cmdline: root=UUID=($uuid) rootflags=subvol=@ rw loglevel=3"
-                    ("    module_path: boot():/" + (ucode) + ".img")
                     "    module_path: boot():/initramfs-linux.img"
                     ""
-                    "/Arch Linux (fallback)"
-                    "    protocol: linux"
-                    "    path: boot():/vmlinuz-linux"
-                    $"    cmdline: root=UUID=($uuid) rootflags=subvol=@ rw loglevel=3"
-                    ("    module_path: boot():/" + (ucode) + ".img")
-                    "    module_path: boot():/initramfs-linux-fallback.img"
+                    "# microcode rides inside initramfs-linux.img via the mkinitcpio"
+                    "# 'microcode' hook (default HOOKS since v38) — do NOT add a separate"
+                    "# module_path for amd-ucode/intel-ucode. https://wiki.archlinux.org/title/Microcode"
                 ]
                 [
                     {
-                        write: (sp boot limine.conf)
+                        write: (tgt boot limine.conf)
                         content: (($entry | str join "\n") + "\n")
                     }
-                ]
-            }
-        }
-        {
-            id: "boot.initramfs"
-            group: "boot"
-            task: "initramfs + fallback"
-            kind: "apply"
-            arch: "x86_64"
-            does: "uncomment PRESETS=('default' 'fallback'); mkinitcpio -P"
-            hint: "Build failed ≠ preset problem: run mkinitcpio -p linux and read the error (MODULES wanting a package that is not installed yet)."
-            check: {|_|
-                let preset_fb = (
-                    has-line (sp etc mkinitcpio.d linux.preset) "^PRESETS=.*fallback"
-                )
-                let img = sp boot initramfs-linux.img | path exists
-                let fb = sp boot initramfs-linux-fallback.img | path exists
-                if $img and ($fb or not $preset_fb) {
-                    st "done" $"img present, fallback=($fb)"
-                } else {
-                    st "todo" $"img=($img) fallback=($fb) preset-asks-fallback=($preset_fb)"
-                }
-            }
-            plan: {|_|
-                [
-                    {
-                        sh: "sed -i \"s/^#PRESETS=('default' 'fallback')/PRESETS=('default' 'fallback')/\" /etc/mkinitcpio.d/linux.preset"
-                    }
-                    {sh: "mkinitcpio -P"}
                 ]
             }
         }
@@ -1057,7 +1210,7 @@ def tasks-snapshots [] {
             does: "write the one-subvolume-per-call snapshot script"
             hint: ""
             check: {|_|
-                let now = (read-file (sp usr local bin snapshot.nu))
+                let now = (read-file (tgt usr local bin snapshot.nu))
                 if ($now | is-empty) {
                     st "todo" "missing"
                 } else if $now == ($SNAPSHOT_NU | str substring 1.. | str trim) {
@@ -1069,10 +1222,10 @@ def tasks-snapshots [] {
             plan: {|_|
                 [
                     {
-                        write: (sp usr local bin snapshot.nu)
+                        write: (tgt usr local bin snapshot.nu)
                         content: ($SNAPSHOT_NU | str substring 1..)
                     }
-                    {sh: "chmod +x /usr/local/bin/snapshot.nu"}
+                    {ch: "chmod +x /usr/local/bin/snapshot.nu"}
                 ]
             }
         }
@@ -1085,8 +1238,16 @@ def tasks-snapshots [] {
             does: "pacman -S cronie; systemctl enable cronie; merge the snapshot lines into root's crontab"
             hint: "Pause: touch /run/snapshot-pause (all) or /run/snapshot-pause-@m (one subvol)."
             check: {|ctx|
-                let en = (q [systemctl is-enabled cronie])
-                let cur = q [crontab -l] | lines | each {|l| $l | str trim }
+                let en = (if (in-iso) {
+                    q [systemctl --root=/mnt is-enabled cronie]
+                } else {
+                    q [systemctl is-enabled cronie]
+                })
+                let cur = (if (in-iso) {
+                    q [arch-chroot /mnt crontab -l]
+                } else {
+                    q [crontab -l]
+                } | lines | each {|l| $l | str trim })
                 let miss = (cron-want | where {|w|
                     not ($cur | any {|c| $c == $w })
                 })
@@ -1097,12 +1258,11 @@ def tasks-snapshots [] {
                 }
             }
             plan: {|_|
-                let cur = (
+                let cur = (if (in-iso) {
+                    q [arch-chroot /mnt crontab -l]
+                } else {
                     q [crontab -l]
-                    | lines
-                    | each {|l| $l | str trim }
-                    | where {|l| not ($l | is-empty) }
-                )
+                } | lines | each {|l| $l | str trim } | where {|l| not ($l | is-empty) })
                 let miss = (cron-want | where {|w|
                     not ($cur | any {|c| $c == $w })
                 })
@@ -1111,14 +1271,19 @@ def tasks-snapshots [] {
                     $lines = ($CRON_HEAD | lines) ++ $lines
                 }
                 $lines = ($lines ++ $miss)
+                let en = (if (in-iso) {
+                    "systemctl enable cronie"
+                } else {
+                    "systemctl enable --now cronie"
+                })
                 [
-                    {sh: "pacman -S --needed --noconfirm cronie"}
+                    {ch: "pacman -S --needed --noconfirm cronie"}
                     {
-                        write: "/tmp/alx/crontab"
+                        write: "/run/alx/crontab"
                         content: (($lines | str join "\n") + "\n")
                     }
-                    {sh: "crontab /tmp/alx/crontab"}
-                    {sh: "systemctl enable --now cronie"}
+                    {ch: "crontab /run/alx/crontab"}
+                    {ch: $en}
                 ]
             }
         }
@@ -1164,7 +1329,11 @@ def tasks-mirrors [] {
 def user-home [user: string] {
 
     # getent prints 7 colon-separated fields; home is the 6th
-    let raw = (q [getent passwd $user])
+    let raw = (if (in-iso) {
+        q [arch-chroot /mnt getent passwd $user]
+    } else {
+        q [getent passwd $user]
+    })
     let fields = $raw | split row ":"
     if ($fields | length) > 5 {
         $fields.5
@@ -1184,7 +1353,7 @@ def tasks-mdrv [] {
             does: "append the [mdrv] block to pacman.conf, then pacman -Syu"
             hint: ""
             check: {|_|
-                let conf = (sp etc pacman.conf)
+                let conf = (tgt etc pacman.conf)
                 let has = (has-line $conf "^\\[mdrv\\]")
                 let srv = (has-line $conf "mdrv\\.github\\.io/alarm")
                 if $has and $srv {
@@ -1196,11 +1365,11 @@ def tasks-mdrv [] {
             plan: {|ctx|
                 [
                     {
-                        append: (sp etc pacman.conf)
+                        append: (tgt etc pacman.conf)
                         content: $"[mdrv]\nSigLevel = Optional TrustAll\nServer = ($MDRV_SERVER)/($ctx.arch)\n\n"
                         unless: "^\\[mdrv\\]"
                     }
-                    {sh: "pacman -Syu --noconfirm"}
+                    {ch: "pacman -Syu --noconfirm"}
                 ]
             }
         }
@@ -1222,13 +1391,13 @@ def tasks-mdrv [] {
             plan: {|ctx|
                 let u = $ctx.s.user
                 [
-                    {sh: "pacman -S --needed --noconfirm base-devel git"}
+                    {ch: "pacman -S --needed --noconfirm base-devel git"}
                     {
                         as: $u
-                        sh: "rm -rf /tmp/paru-bin && git clone --depth=1 https://aur.archlinux.org/paru-bin.git /tmp/paru-bin && cd /tmp/paru-bin && makepkg -f --noconfirm"
+                        ch: "rm -rf /tmp/paru-bin && git clone --depth=1 https://aur.archlinux.org/paru-bin.git /tmp/paru-bin && cd /tmp/paru-bin && makepkg -f --noconfirm"
                     }
                     {
-                        sh: "pacman -U --noconfirm /tmp/paru-bin/paru-bin-*.pkg.tar.zst"
+                        ch: "pacman -U --noconfirm /tmp/paru-bin/paru-bin-*.pkg.tar.zst"
                     }
                 ]
             }
@@ -1242,7 +1411,7 @@ def tasks-mdrv [] {
             does: "just curl prek; unpack the u27-dist tarball into /g; just bootstrap as the user"
             hint: "just bootstrap runs prek install + nu scripts/u27.nu bootstrap (writes the ~/.u.nuon skeleton when missing, then applies every link)."
             check: {|ctx|
-                let repo = sp g u27 apps.nuon | path exists
+                let repo = (tgt g u27 apps.nuon) | path exists
                 let home = (user-home $ctx.s.user)
                 let manifest = (not ($home | is-empty)) and (($home | path join .u.nuon) | path exists)
                 if $repo and $manifest {
@@ -1256,18 +1425,608 @@ def tasks-mdrv [] {
             plan: {|ctx|
                 let u = $ctx.s.user
                 mut steps = [
-                    {sh: "pacman -S --needed --noconfirm just curl prek git"}
-                    {sh: $"install -d -o ($u) -g ($u) /g"}
+                    {ch: "pacman -S --needed --noconfirm just curl prek git"}
+                    {ch: $"install -d -o ($u) -g ($u) /g"}
                 ]
-                if not ((sp g u27 apps.nuon) | path exists) {
+                if not ((tgt g u27 apps.nuon) | path exists) {
                     $steps = ($steps ++ [
-                        {as: $u, sh: ("mkdir -p /g/u27 && curl -fsSL " + $U27_DIST + " | tar xz -C /g")}
+                        {as: $u, ch: ("mkdir -p /g/u27 && curl -fsSL " + $U27_DIST + " | tar xz -C /g")}
                     ])
                 }
                 $steps = ($steps ++ [
-                    {as: $u, sh: "cd /g/u27 && just bootstrap"}
+                    {as: $u, ch: "cd /g/u27 && just bootstrap"}
                 ])
                 $steps
+                $steps
+            }
+        }
+    ]
+}
+
+# ---------- ISO-stage helpers + tasks ----------
+
+# reasons a disk is unsafe to wipe; empty list = safe
+def disk-problems [disk: string] {
+    let d = $disk | str trim | str replace --regex "^/dev/" ""
+    if ($d | is-empty) {
+        ["no disk chosen (fill the DISK field)"]
+    } else {
+        let full = $"/dev/($d)"
+        let rows = q [lsblk -nb -o "NAME,SIZE,TYPE,MOUNTPOINT" $full] | lines
+        if ($rows | is-empty) {
+            [$"($full) does not exist"]
+        } else {
+            let top = $rows | get 0 | split row " "
+            let size = $top | get 1? | default "0"
+            let mounts = ($rows | skip 1 | each {|l|
+                $l | split row " " | get 3? | default ""
+            } | where {|m| not ($m | is-empty) })
+            # the actual install medium is what /run/archiso/bootmnt sits on;
+            # airootfs itself is a loop device (copytoram) or a partition
+            let isosrc = (if (q [findmnt -n -o SOURCE /run/archiso/bootmnt] | is-empty) {
+                q [findmnt -n -o SOURCE /run/archiso]
+            } else {
+                q [findmnt -n -o SOURCE /run/archiso/bootmnt]
+            })
+            # /dev/sdb1 -> /dev/sdb ; /dev/loop0 -> /dev/loop (RAM, wiping the stick is fine)
+            let isodisk = $isosrc | str replace --regex "\\d+$" ""
+            let on_medium = (not ($isodisk | is-empty)) and ($isodisk == $full)
+            mut why = []
+            if $on_medium {
+                $why = ($why ++ ["that is the ISO medium itself"])
+            }
+            let small = (int-or $size 0) < 21474836480
+            if $small {
+                $why = ($why ++ ["smaller than 20 GiB"])
+            }
+            if not ($mounts | is-empty) {
+                $why = (
+                    $why ++ [
+                        $"has mounted partitions: ($mounts | str join ' ') — umount -R first"
+                    ]
+                )
+            }
+            $why
+        }
+    }
+}
+
+# {pkgs, why} record written to /run/alx/firmware.nuon by iso.firmware
+def fw-scan-record [] {
+    let ids = fw-ids | uniq
+    {
+        pkgs: (fw-map $ids)
+        why: ($ids | each {|i| { id: $i, pkgs: (fw-map [$i]) } })
+    }
+}
+
+# shared fstab completeness check (12 subvols + ESP + swapfile)
+def fstab-gaps [] {
+    let lines = (file-lines (tgt etc fstab) | where {|l|
+        not ($l =~ "^\\s*(#|$)")
+    })
+    if ($lines | is-empty) {
+        ["fstab empty"]
+    } else {
+        let miss = ($SUBVOLS | where {|s|
+            not ($lines | any {|l|
+                $l =~ ("subvol=/?" + $s + "(,|\\s|$)")
+            })
+        })
+        let esp = ($lines | any {|l|
+            ($l =~ "vfat") and ($l =~ "/boot|/efi")
+        })
+        let swap = ($lines | any {|l|
+            $l =~ "swapfile"
+        })
+        mut why = $miss
+        if not $esp { $why = ($why ++ ["ESP"]) }
+        if not $swap { $why = ($why ++ ["swapfile"]) }
+        $why
+    }
+}
+
+# hard gate before any ISO queue: preflight must be green
+def gate-refusals [] {
+    if not (in-iso) {
+        []
+    } else {
+        mut why = []
+        let uefi = (q [cat /sys/firmware/efi/fw_platform_size])
+        if $uefi != "64" {
+            $why = ($why ++ ["not booted in UEFI 64-bit mode"])
+        }
+        let code = (
+            q [
+                curl
+                -fsS
+                --max-time
+                8
+                -o
+                /dev/null
+                -w
+                "%{http_code}"
+                https://geo.mirror.pkgbuild.com/
+            ]
+        )
+        if ($code | is-empty) {
+            $why = ($why ++ ["no network — sort out preflight.net first"])
+        }
+        let sk = (clock-skew)
+        let off = (not ($sk | is-empty)) and (($sk | math abs) >= 300)
+        if $off {
+            $why = ($why ++ [$"clock off by ($sk)s — run preflight.clock"])
+        }
+        $why
+    }
+}
+
+# the hidden password prompt runs when the queue touches passwords at all
+def needs-passwd [ids: list<string>] {
+    ($ids | any {|i| $i == "iso.passwd" }) or ($ids | any {|i| $i == "iso.sshd" })
+}
+
+def tasks-iso [] {
+    [
+        {
+            id: "preflight.clock"
+            group: "iso"
+            task: "clock sane (GPG needs it)"
+            kind: "apply"
+            arch: "any"
+            does: "timedatectl set-ntp true (offline: timedatectl set-time 'YYYY-MM-DD HH:MM')"
+            hint: "A clock ~7h off (WIB vs UTC) makes pacman fail with 'gpg key ... in the future'."
+            check: {|_|
+                let sk = (clock-skew)
+                if ($sk | is-empty) {
+                    st "partial" "no network — check preflight.net first"
+                } else {
+                    let abs = $sk | math abs
+                    if $abs < 300 {
+                        st "done" $"clock within ($abs)s of the mirror"
+                    } else {
+                        st "todo" $"clock off by ($sk)s — positive means behind"
+                    }
+                }
+            }
+            plan: {|_|
+                [
+                    {sh: "timedatectl set-ntp true"}
+                ]
+            }
+        }
+        {
+            id: "preflight.net"
+            group: "iso"
+            task: "network reachable"
+            kind: "manual"
+            arch: "any"
+            does: ""
+            hint: "Ethernet just works. Wi-Fi on the ISO console:\n  iwctl station wlan0 scan\n  iwctl station wlan0 connect \"SSID\"\nThen: ping -c1 geo.mirror.pkgbuild.com"
+            check: {|_|
+                let code = (
+                    q [
+                        curl
+                        -fsS
+                        --max-time
+                        8
+                        -o
+                        /dev/null
+                        -w
+                        "%{http_code}"
+                        https://geo.mirror.pkgbuild.com/
+                    ]
+                )
+                if $code == "200" or $code == "301" or $code == "302" {
+                    st "done" "geo mirror reachable"
+                } else {
+                    st "todo" "no net (curl failed)"
+                }
+            }
+            plan: {|_| [] }
+        }
+        {
+            id: "preflight.uefi"
+            group: "iso"
+            task: "UEFI 64-bit boot"
+            kind: "manual"
+            arch: "x86_64"
+            does: ""
+            hint: "Reboot the ISO and pick the UEFI entry. Test: ls /sys/firmware/efi/efivars must exist."
+            check: {|_|
+                if (q [cat /sys/firmware/efi/fw_platform_size]) == "64" {
+                    st "done" "UEFI 64-bit"
+                } else {
+                    st "todo" "not UEFI (or 32-bit) — BIOS installs are out of scope"
+                }
+            }
+            plan: {|_| [] }
+        }
+        {
+            id: "preflight.ram"
+            group: "iso"
+            task: "enough RAM (>= 1 GiB)"
+            kind: "manual"
+            arch: "any"
+            does: ""
+            hint: "copytoram=auto needs RAM >= ISO size; the cowspace grows on demand."
+            check: {|_|
+                let raw = (
+                    q [grep MemTotal /proc/meminfo]
+                    | str replace --regex "^MemTotal:\\s*" ""
+                    | str replace --regex "\\s.*$" ""
+                )
+                let mib = (int-or $raw 0) / 1024 | into int
+                if $mib >= 1024 {
+                    st "done" $"($mib) MiB"
+                } else {
+                    st "todo" $"($mib) MiB — too small"
+                }
+            }
+            plan: {|_| [] }
+        }
+        {
+            id: "iso.disk"
+            group: "iso"
+            task: "partition DISK (WIPES IT)"
+            kind: "apply"
+            arch: "x86_64"
+            does: "sgdisk --zap-all <disk>; ESP 1 GiB (ef00) + root, rest"
+            hint: "GPT · ESP 1 GiB · btrfs root. The TUI asks you to type the device name before this runs, and refuses disks that are mounted, tiny, or the ISO medium itself."
+            check: {|ctx|
+                let why = (disk-problems $ctx.s.disk)
+                let d = $ctx.s.disk | str trim | str replace --regex "^/dev/" ""
+                let t1 = (q [
+                    lsblk
+                    -nb
+                    -o
+                    PARTTYPENAME
+                    (part-path $d 1)
+                ] | str trim)
+                let t2 = (q [
+                    lsblk
+                    -nb
+                    -o
+                    PARTTYPENAME
+                    (part-path $d 2)
+                ] | str trim)
+                let made = ($t1 == "EFI System") and ($t2 == "Linux filesystem")
+                if ($why | is-empty) and not $made {
+                    st "todo" "safe to wipe — read the plan first"
+                } else if $made {
+                    st "done" "partitioned"
+                } else {
+                    st "partial" ($why | str join "; ")
+                }
+            }
+            plan: {|ctx|
+                let d = $ctx.s.disk | str trim | str replace --regex "^/dev/" ""
+                [
+                    {sh: $"sgdisk --zap-all /dev/($d)"}
+                    {sh: $"sgdisk -n 1:0:+1G -t 1:ef00 -n 2:0:0 /dev/($d)"}
+                    {sh: $"partprobe /dev/($d)"}
+                ]
+            }
+        }
+        {
+            id: "iso.fs"
+            group: "iso"
+            task: "mkfs ESP + root (ALX)"
+            kind: "apply"
+            arch: "x86_64"
+            does: "mkfs.fat -n ESP on part1; mkfs.btrfs -L ALX on part2"
+            hint: "FAT label must not be 'EFI' (firmware bug) — hence ESP. Root label ALX."
+            check: {|ctx|
+                let d = $ctx.s.disk | str trim | str replace --regex "^/dev/" ""
+                let fat = (q [
+                    lsblk
+                    -nb
+                    -o
+                    "FSTYPE,LABEL"
+                    (part-path $d 1)
+                ] | str trim)
+                let btr = (q [
+                    lsblk
+                    -nb
+                    -o
+                    "FSTYPE,LABEL"
+                    (part-path $d 2)
+                ] | str trim)
+                if ($fat =~ "vfat") and ($fat =~ "ESP") and ($btr =~ "btrfs") and ($btr =~ "ALX") {
+                    st "done" "ESP + ALX"
+                } else {
+                    st "todo" $"p1=($fat) p2=($btr)"
+                }
+            }
+            plan: {|ctx|
+                let d = $ctx.s.disk | str trim | str replace --regex "^/dev/" ""
+                [
+                    {sh: $"mkfs.fat -F 32 -n ESP (part-path $d 1)"}
+                    {sh: $"mkfs.btrfs -f -L ALX (part-path $d 2)"}
+                ]
+            }
+        }
+        {
+            id: "iso.subvol"
+            group: "iso"
+            task: "12 subvolumes"
+            kind: "apply"
+            arch: "x86_64"
+            does: "create @ @home @db @log @snapshots @swap @g @m @o @c @x @z on the top level"
+            hint: ""
+            check: {|ctx|
+                let d = $ctx.s.disk | str trim | str replace --regex "^/dev/" ""
+                let top = "/run/alx-chk"
+                let script = $"mkdir -p ($top) && mount (part-path $d 2) ($top) && btrfs subvolume list ($top) | wc -l && umount ($top) && rmdir ($top)"
+                let n = (int-or (q [sh -c $script]) 0)
+                if $n >= 12 {
+                    st "done" $"($n) subvolumes"
+                } else {
+                    st "todo" $"($n)/12 subvolumes"
+                }
+            }
+            plan: {|ctx|
+                let d = $ctx.s.disk | str trim | str replace --regex "^/dev/" ""
+                let top = "/run/alx-top"
+                mut steps = [
+                    {sh: $"mkdir -p ($top) && mount (part-path $d 2) ($top)"}
+                ]
+                for s in $SUBVOLS {
+                    $steps = (
+                        $steps ++ [
+                            {
+                                sh: $"btrfs subvolume create ($top)/($s) 2>/dev/null || true"
+                            }
+                        ]
+                    )
+                }
+                $steps = ($steps ++ [
+                    {sh: $"umount ($top) && rmdir ($top)"}
+                ])
+                $steps
+            }
+        }
+        {
+            id: "iso.mount"
+            group: "iso"
+            task: "mount everything under /mnt"
+            kind: "apply"
+            arch: "x86_64"
+            does: "umount -R /mnt; mount @ + 11 subvols with final options; ESP at /mnt/boot; chattr +C /mnt/db"
+            hint: ""
+            check: {|_|
+                let n = q [findmnt -R /mnt] | lines | length
+                let rootok = (q [findmnt -no OPTIONS /mnt]) =~ "subvol=/@"
+                if $rootok and $n >= 13 {
+                    st "done" $"($n - 1) mounts"
+                } else {
+                    st "todo" $"root=@=($rootok) findmnt-lines=($n)"
+                }
+            }
+            plan: {|ctx|
+                let d = $ctx.s.disk | str trim | str replace --regex "^/dev/" ""
+                let dev = (part-path $d 2)
+                [
+                    {sh: "swapoff /mnt/swap/swapfile 2>/dev/null || true"}
+                    {sh: "umount -R /mnt 2>/dev/null || true"}
+                    {
+                        sh: $"mount -o noatime,compress=zstd:1,subvol=/@ ($dev) /mnt"
+                    }
+                    {
+                        sh: "mkdir -p /mnt/{boot,g,m,o,c,x,db,home,var/log,.snapshots,swap,n}"
+                    }
+                    {
+                        sh: $"mount -o noatime,compress=zstd:1,subvol=/@home ($dev) /mnt/home"
+                    }
+                    {
+                        sh: $"mount -o noatime,compress=zstd:1,subvol=/@log ($dev) /mnt/var/log"
+                    }
+                    {sh: $"mount -o subvol=/@db ($dev) /mnt/db"}
+                    {sh: $"mount -o subvol=/@snapshots ($dev) /mnt/.snapshots"}
+                    {sh: $"mount -o subvol=/@swap ($dev) /mnt/swap"}
+                    {
+                        sh: $"mount -o noatime,compress=zstd:1,subvol=/@g ($dev) /mnt/g"
+                    }
+                    {
+                        sh: $"mount -o noatime,compress=zstd:1,subvol=/@m ($dev) /mnt/m"
+                    }
+                    {
+                        sh: $"mount -o noatime,compress=zstd:1,subvol=/@o ($dev) /mnt/o"
+                    }
+                    {
+                        sh: $"mount -o noatime,compress=zstd:1,subvol=/@c ($dev) /mnt/c"
+                    }
+                    {
+                        sh: $"mount -o noatime,compress=zstd:1,subvol=/@x ($dev) /mnt/x"
+                    }
+                    {
+                        sh: $"mount -o noatime,compress=zstd:1,subvol=/@z ($dev) /mnt/z"
+                    }
+                    {sh: $"mount (part-path $d 1) /mnt/boot"}
+                    {sh: "chattr +C /mnt/db"}
+                ]
+            }
+        }
+        {
+            id: "iso.swap"
+            group: "iso"
+            task: "swapfile on @swap"
+            kind: "apply"
+            arch: "any"
+            does: "btrfs mkswapfile --size NG /mnt/swap/swapfile; chmod 600; swapon"
+            hint: ""
+            check: {|ctx|
+                let size = (int-or (q [stat -c %s /mnt/swap/swapfile]) 0)
+                let want = (want-gib $ctx.s.swap)
+                let active = ((q [swapon --show=NAME --noheadings] | lines | any {|l|
+                    $l =~ "swapfile"
+                }))
+                if $size == $want and $active {
+                    st "done" $"($ctx.s.swap) GiB active"
+                } else {
+                    st "todo" $"size=($size / 1073741824 | into int)G active=($active)"
+                }
+            }
+            plan: {|ctx|
+                [
+                    {sh: "rm -f /mnt/swap/swapfile"}
+                    {
+                        sh: $"btrfs filesystem mkswapfile --size ($ctx.s.swap)G /mnt/swap/swapfile"
+                    }
+                    {sh: "chmod 600 /mnt/swap/swapfile"}
+                    {sh: "swapon /mnt/swap/swapfile"}
+                ]
+            }
+        }
+        {
+            id: "iso.firmware"
+            group: "iso"
+            task: "firmware scan"
+            kind: "apply"
+            arch: "any"
+            does: "scan lspci/lsusb vendor ids, write the recommended linux-firmware-* list to /run/alx/firmware.nuon"
+            hint: "The file is a plain nuon record: edit the pkgs list before running iso.pacstrap if you disagree with the scan."
+            check: {|_|
+                if ("/run/alx/firmware.nuon" | path exists) {
+                    let rec = (open /run/alx/firmware.nuon)
+                    st "done" ($rec.pkgs? | default [] | str join " ")
+                } else {
+                    st "todo" "not scanned yet"
+                }
+            }
+            plan: {|_|
+                [
+                    {sh: "mkdir -p /run/alx"}
+                    {
+                        write: "/run/alx/firmware.nuon"
+                        content: ((fw-scan-record | to nuon) + "\n")
+                    }
+                ]
+            }
+        }
+        {
+            id: "iso.pacstrap"
+            group: "iso"
+            task: "pacstrap the base system"
+            kind: "apply"
+            arch: "x86_64"
+            does: "pacstrap -K /mnt base linux + the full extra list + firmware from the scan"
+            hint: "Run iso.firmware first; edit /run/alx/firmware.nuon to adjust the firmware list."
+            check: {|ctx|
+                let miss = base-want | where {|p| not ($p in $ctx.pkgs) }
+                if ($miss | is-empty) {
+                    st "done" "all present"
+                } else {
+                    st "todo" $"missing ($miss | str join ' ')"
+                }
+            }
+            plan: {|_|
+                let want = (base-want)
+                let all = $want ++ [limine efibootmgr] | uniq
+                [
+                    {sh: $"pacstrap -K /mnt ($all | str join ' ')"}
+                ]
+            }
+        }
+        {
+            id: "iso.fstab"
+            group: "iso"
+            task: "genfstab (overwrite)"
+            kind: "apply"
+            arch: "x86_64"
+            does: "genfstab -U /mnt > /mnt/etc/fstab; + swapfile line"
+            hint: "Overwrites on purpose — >> would duplicate lines on every re-run."
+            check: {|_|
+                let why = (fstab-gaps)
+                if ($why | is-empty) {
+                    st "done" "12 subvols + ESP + swapfile"
+                } else {
+                    st "partial" $"missing: ($why | str join ', ')"
+                }
+            }
+            plan: {|_|
+                [
+                    {sh: "genfstab -U /mnt > /mnt/etc/fstab"}
+                    {
+                        append: "/mnt/etc/fstab"
+                        content: "/swap/swapfile none swap defaults 0 0\n"
+                        unless: "^/swap/swapfile\\s"
+                    }
+                ]
+            }
+        }
+        {
+            id: "iso.passwd"
+            group: "iso"
+            task: "passwords root + user"
+            kind: "apply"
+            arch: "any"
+            does: "chpasswd root+user inside the chroot from the 0600 tmpfs file (the TUI collects them hidden)"
+            hint: "Collected by the TUI when this task is picked; never shown, never logged, deleted right after."
+            check: {|ctx|
+                let root = (pw-set (tgt etc shadow) "root")
+                let user = (pw-set (tgt etc shadow) $ctx.s.user)
+                if $root and $user {
+                    st "done" "root + user set"
+                } else {
+                    st "todo" $"root=($root) ($ctx.s.user)=($user)"
+                }
+            }
+            plan: {|_|
+                [
+                    {ch: $"chpasswd < (pass-file)"}
+                    {ch: $"rm -f (pass-file)"}
+                ]
+            }
+        }
+        {
+            id: "iso.sshd"
+            group: "iso"
+            task: "ssh into the ISO (optional)"
+            kind: "apply"
+            arch: "any"
+            does: "set a temp root password on the ISO host (hidden prompt); sshd is already enabled; print the IP"
+            hint: "Then: ssh root@<ip> — a much better keyboard for the rest of the install. The password dies with the ISO session."
+            check: {|_|
+                let en = (q [systemctl is-active sshd])
+                let pw = (pw-set /etc/shadow "root")
+                if $en == "active" and $pw {
+                    st "done" "sshd active, root password set"
+                } else {
+                    st "todo" $"sshd=($en) root-pw=($pw)"
+                }
+            }
+            plan: {|_|
+                [
+                    {sh: $"grep '^root:' (pass-file) | chpasswd"}
+                    {sh: "ip -brief address show"}
+                ]
+            }
+        }
+        {
+            id: "iso.finish"
+            group: "iso"
+            task: "unmount + reboot hint"
+            kind: "apply"
+            arch: "any"
+            does: "swapoff; umount -R /mnt; then reboot when you are ready"
+            hint: "After reboot the machine boots the installed system (Limine). Run alx again there for the post-install checklist."
+            check: {|_|
+                let n = q [findmnt -R /mnt] | lines | length
+                if $n <= 1 {
+                    st "done" "/mnt clean — reboot when ready"
+                } else {
+                    st "todo" $"($n - 1) mounts still under /mnt"
+                }
+            }
+            plan: {|_|
+                [
+                    {sh: "swapoff -a 2>/dev/null || true"}
+                    {sh: "umount -R /mnt"}
+                    {
+                        sh: "echo 'unmounted. reboot with: systemctl reboot (or poweroff)'"
+                    }
+                ]
             }
         }
     ]
@@ -1276,10 +2035,18 @@ def tasks-mdrv [] {
 # ---------- the registry ----------
 
 def tasks [] {
-    (
+    mut all = (
         (tasks-base) ++ (tasks-storage) ++ (tasks-boot) ++ (tasks-snapshots) ++ (tasks-mirrors) ++ (tasks-mdrv)
     )
-    | where {|t| $t.arch == "any" or $t.arch == (arch) }
+    if (in-iso) {
+        # dedicated ISO tasks; the ones superseded by them disappear
+        $all = ($all ++ (tasks-iso))
+        $all = (
+            $all
+            | where {|t| not ($t.id in ["base.pkgs", "base.passwd", "storage.fstab"]) }
+        )
+    }
+    $all | where {|t| $t.arch == "any" or $t.arch == (arch) }
 }
 
 # ---------- settings ----------
@@ -1290,31 +2057,56 @@ def or-default [v: string, d: string] {
 }
 
 def default-settings [] {
-    let host = (or-default (read-file (sp etc hostname)) "archlinux")
+    let host = (
+        if (in-iso) { "archlinux" } else { or-default (read-file (sp etc hostname)) "archlinux" }
+    )
     let user = or-default ($env.SUDO_USER? | default "") "ua"
+    mut d = {
+        hostname: $host
+        swap: 8
+        user: $user
+        disk: ""
+    }
+    if (in-iso) {
+        # answers persisted by a previous ISO session (resume after reboot)
+        let f = (tgt etc alx iso.nuon)
+        if ($f | path exists) {
+            let p = (try { open $f } catch { {} })
+            $d = {
+                hostname: (or-default ($p.hostname? | default "" | into string) $d.hostname)
+                swap: (int-or ($p.swap? | default "" | into string) $d.swap)
+                user: (or-default ($p.user? | default "" | into string) $d.user)
+                disk: (or-default ($p.disk? | default "" | into string) $d.disk)
+            }
+        }
+    }
     {
-        hostname: (or-default ($env.ALX_HOSTNAME? | default "") $host)
-        swap: (int-or ($env.ALX_SWAP? | default "") 8)
-        user: (or-default ($env.ALX_USER? | default "") $user)
+        hostname: (or-default ($env.ALX_HOSTNAME? | default "") $d.hostname)
+        swap: (int-or ($env.ALX_SWAP? | default "") $d.swap)
+        user: (or-default ($env.ALX_USER? | default "") $d.user)
+        disk: (or-default ($env.ALX_DISK? | default "") $d.disk)
     }
 }
 
-# settings as the TUI hands them back: three textbox strings
+# settings as the TUI hands them back: textbox strings (disk only on the ISO)
 def settings-from [
     host: string
     swap: string
     user: string
+    disk: string
     fallback: record
 ] {
     let h = (or-default $host $fallback.hostname)
     let u = (or-default $user $fallback.user)
     let n = (int-or $swap $fallback.swap)
+    let dk = $disk | str trim | str replace --regex "^/dev/" ""
     {
         hostname: (
             if ($h =~ "^[A-Za-z0-9][A-Za-z0-9.-]*$") { $h } else { $fallback.hostname }
         )
         swap: (if $n > 0 and $n < 512 { $n } else { $fallback.swap })
         user: (if ($u =~ "^[a-z_][a-z0-9_-]*$") { $u } else { $fallback.user })
+        disk: (if ($dk | is-empty) { $fallback.disk } else { $dk })
     }
 }
 
@@ -1323,6 +2115,7 @@ def settings-from-state [state: record] {
         ($state.values.host? | default "")
         ($state.values.swap? | default "")
         ($state.values.user? | default "")
+        ($state.values.disk? | default "")
         (default-settings)
     )
 }
@@ -1372,8 +2165,16 @@ def find-task [id: string] {
 # ---------- plan: describe + execute ----------
 
 def describe-step [step: record] {
-    if not ($step.as? | is-empty) {
+    if (not ($step.as? | is-empty)) and (not ($step.ch? | is-empty)) {
+        if (in-iso) {
+            $"  as ($step.as) in chroot: ($step.ch)"
+        } else {
+            $"  as ($step.as): ($step.ch)"
+        }
+    } else if not ($step.as? | is-empty) {
         $"  as ($step.as): ($step.sh)"
+    } else if not ($step.ch? | is-empty) {
+        $"  chroot $ ($step.ch)"
     } else if not ($step.sh? | is-empty) {
         $"  $ ($step.sh)"
     } else if not ($step.write? | is-empty) {
@@ -1421,26 +2222,88 @@ def log-lines [id: string] {
 def exec-plan [t: record, s: record] {
 
     # one step failing stops the plan; the exit code lands in <id>.done
+    # ALX_DRY=1 records command steps to ALX_DRY_LOG instead of running
+    # them (write/append still happen so tests can inspect real results)
     let ctx = (make-ctx $s)
+    let dry = ($env.ALX_DRY? | default "") == "1"
+    let drylog = $env.ALX_DRY_LOG? | default ""
     mut code = 0
     for step in (do $t.plan $ctx) {
-        let r = if not ($step.as? | is-empty) {
+        let r = if (not ($step.as? | is-empty)) and (not ($step.ch? | is-empty)) {
+            if (in-iso) {
+                print $"as ($step.as) in chroot: ($step.ch)"
+                if $dry {
+                    record-dry $drylog $"arch-chroot /mnt runuser -u ($step.as) sh -c ($step.ch)"
+                } else {
+                    (
+                        ^arch-chroot /mnt runuser -u $step.as -- env HOME=$"/home/($step.as)" sh -c $step.ch
+                        | complete
+                    )
+                }
+            } else {
+                print $"as ($step.as): ($step.ch)"
+                if $dry {
+                    record-dry $drylog $"sudo -H -u ($step.as) sh -c ($step.ch)"
+                } else {
+                    (^sudo -H -u $step.as sh -c $step.ch | complete)
+                }
+            }
+        } else if not ($step.as? | is-empty) {
             print $"as ($step.as): ($step.sh)"
-            (^sudo -H -u $step.as sh -c $step.sh | complete)
+            if $dry {
+                record-dry $drylog $"as ($step.as) sh -c ($step.sh)"
+            } else {
+                (^sudo -H -u $step.as sh -c $step.sh | complete)
+            }
+        } else if not ($step.ch? | is-empty) {
+            if (in-iso) {
+                print $"chroot $ ($step.ch)"
+                if $dry {
+                    record-dry $drylog $"arch-chroot /mnt sh -c ($step.ch)"
+                } else {
+                    (^arch-chroot /mnt sh -c $step.ch | complete)
+                }
+            } else {
+                print $"$ ($step.ch)"
+                if $dry {
+                    record-dry $drylog $"sh -c ($step.ch)"
+                } else {
+                    (^sh -c $step.ch | complete)
+                }
+            }
         } else if not ($step.sh? | is-empty) {
             print $"$ ($step.sh)"
-            (^sh -c $step.sh | complete)
+            if $dry {
+                record-dry $drylog $"sh -c ($step.sh)"
+            } else {
+                (^sh -c $step.sh | complete)
+            }
         } else if not ($step.write? | is-empty) {
             print $"write ($step.write)"
+            # write/append always happen: they are the safe, file-scoped ops;
+            # dry mode only replaces command execution (tests rely on this)
             mkdir ($step.write | path dirname)
             $step.content | save -f $step.write
+            record-dry $drylog $"write ($step.write)"
             {exit_code: 0, stdout: "", stderr: ""}
         } else {
             print $"append ($step.append)"
             let cur = (
                 if ($step.append | path exists) { open --raw $step.append } else { "" }
             )
-            ($cur + $step.content) | save -f $step.append
+            let skip = (
+                if ($step.unless? | is-empty) {
+                    false
+                } else {
+                    ($cur | lines | any {|l| $l =~ $step.unless })
+                }
+            )
+            if $skip {
+                print "  skip: unless pattern already present"
+            } else {
+                ($cur + $step.content) | save -f $step.append
+            }
+            record-dry $drylog $"append ($step.append) unless ($step.unless? | default '')"
             {exit_code: 0, stdout: "", stderr: ""}
         }
         if ($r.stdout | str trim | is-empty) == false {
@@ -1451,7 +2314,14 @@ def exec-plan [t: record, s: record] {
         }
         if $r.exit_code != 0 {
             $code = $r.exit_code
-            print $"FAILED (exit ($code)) at: ($step.sh? | default $step.write?)"
+            let where = (
+                $step.sh?
+                | default (
+                    $step.ch?
+                    | default ($step.write? | default $step.append? | default "")
+                )
+            )
+            print $"FAILED — exit ($code) at: ($where)"
             break
         }
     }
@@ -1473,13 +2343,28 @@ def summary [rows: list<any>] {
 }
 
 def build [rows: list<any>, s: record] {
-    $rows
-    | tui split --vertical --sizes [3 1fr] [
-        (tui split --sizes [1fr 1fr 1fr] [
+    let boxes = (if (in-iso) {
+        [
             (tui textbox --id host --title "hostname" --value $s.hostname)
             (tui textbox --id swap --title "swap GiB" --value ($s.swap | into string))
             (tui textbox --id user --title "user" --value $s.user)
-        ])
+            (tui textbox --id disk --title "disk to WIPE" --value $s.disk)
+        ]
+    } else {
+        [
+            (tui textbox --id host --title "hostname" --value $s.hostname)
+            (tui textbox --id swap --title "swap GiB" --value ($s.swap | into string))
+            (tui textbox --id user --title "user" --value $s.user)
+        ]
+    })
+    let cols = (if (in-iso) {
+        [1fr 1fr 1fr 1fr]
+    } else {
+        [1fr 1fr 1fr]
+    })
+    $rows
+    | tui split --vertical --sizes [3 1fr] [
+        (tui split --sizes $cols $boxes)
         (tui split --sizes [66 1fr] [
             (tui table --id tasks --title "tasks" --multi --columns [status task detail])
             (tui split --vertical --sizes [1fr 12] [
@@ -1515,23 +2400,66 @@ def rows-for [s: record] {
 
 def confirm-tui [picked: list<any>, s: record] {
     let items = $picked | each {|r| {id: $r.id, label: $r.task} }
-    $items
-    | tui split --sizes [42 1fr] [
+    let wiping = $picked | any {|r| $r.id == "iso.disk" }
+    let sizes = (if $wiping { [42 1fr 3] } else { [42 1fr] })
+    let foot = (
+        if $wiping { $"type '($s.disk)' below, then enter · esc/q: cancel" } else { "enter: run all listed · esc/q: cancel" }
+    )
+    mut ui = [
         (tui select --id pick --display label --title "run these?")
         (tui preview --id plan --title "plan" {|row|
             let t = (find-task $row.id)
             ([$"($row.label)"] ++ [""] ++ (plan-lines $t $s)) | str join "\n"
         })
     ]
-    | tui label --status "enter: run all listed · esc/q: cancel"
+    if $wiping {
+        $ui = ($ui ++ [
+            (tui textbox --id confirm --title "confirm: type the device name" --value "")
+        ])
+    }
+    $items
+    | tui split --sizes $sizes $ui
+    | tui label --status $foot
     | tui run --dialog --size [100 30]
 }
 
-def launch [id: string, s: record] {
+# hidden prompts before a queue that needs passwords; 0600 tmpfs, never logged
+def collect-passwords [ids: list<string>, user: string] {
+    if not (needs-passwd $ids) {
+        ""
+    } else {
+        let need_user = $ids | any {|i| $i == "iso.passwd" }
+        print ""
+        let rp = input --suppress-output "root password: " | str trim
+        let uok = ($rp | is-empty) == false
+        if $uok and $need_user {
+            let up = input --suppress-output $"password for ($user): " | str trim
+            if ($up | is-empty) {
+                print "empty password — queue aborted"
+                exit 1
+            }
+            mkdir "/run/alx"
+            $"root:($rp)\n($user):($up)\n" | save -f (pass-file)
+            ^chmod 600 (pass-file)
+        } else if $uok {
+            mkdir "/run/alx"
+            $"root:($rp)\n" | save -f (pass-file)
+            ^chmod 600 (pass-file)
+        } else {
+            print "empty password — queue aborted"
+            exit 1
+        }
+    }
+}
+
+# one detached process runs the picked ids in order, stopping at the first failure
+def launch-seq [ids: list<string>, s: record] {
     mkdir (log-dir)
-    rm --force (log-file $id) (done-file $id)
+    let seqlog = (log-file "queue")
+    rm --force $seqlog (done-file "queue")
+    let idstr = $ids | str join ","
     let cmd = (
-        "setsid nu '" + $SELF + "' --run '" + $id + "' --hostname '" + $s.hostname + "' --swap " + ($s.swap | into string) + " --user '" + $s.user + "' > '" + (log-file $id) + "' 2>&1 < /dev/null &"
+        "setsid nu '" + $SELF + "' --run-seq '" + $idstr + "' --hostname '" + $s.hostname + "' --swap " + ($s.swap | into string) + " --user '" + $s.user + "' --disk '" + $s.disk + "' > '" + $seqlog + "' 2>&1 < /dev/null &"
     )
     ^sh -c $cmd | ignore
 }
@@ -1552,43 +2480,80 @@ def tui-main [] {
         }
         # a textbox's Enter hands back its text: adopt the settings and reopen
         if not (is-rows $r.selected) {
-            let host = $r.values.host? | default ""
-            let swap = $r.values.swap? | default ""
-            let user = $r.values.user? | default ""
-            $s = (settings-from $host $swap $user $s)
+            $s = (settings-from-state $r)
             $rows = (rows-for $s)
             continue
         }
         let picked = $r.selected | where {|x| not ($x.id? | is-empty) }
-        $s = (
-            (settings-from
-                ($r.values.host? | default "")
-                ($r.values.swap? | default "")
-                ($r.values.user? | default "")
-                $s
-            )
-        )
+        $s = (settings-from-state $r)
         if ($picked | is-empty) {
             $rows = (rows-for $s)
             continue
         }
+        let ids = $picked | get id
+        if (in-iso) {
+            let bad = (gate-refusals)
+            if not ($bad | is-empty) {
+                print ($bad | each {|l| $"GATE: ($l)" } | str join "\n")
+                $rows = (rows-for $s)
+                continue
+            }
+        }
+        let wiping = $ids | any {|i| $i == "iso.disk" }
+        if $wiping {
+            let dp = (disk-problems $s.disk)
+            if not ($dp | is-empty) {
+                print $"disk unsafe: ($dp | str join '; ')"
+                $rows = (rows-for $s)
+                continue
+            }
+        }
         let c = (confirm-tui $picked $s)
         if $c.action == "submit" and not ($c.selected | is-empty) {
-            for p in $picked {
-                launch $p.id $s
+            if $wiping {
+                let typed = (
+                    $c.values.confirm?
+                    | default ""
+                    | str trim
+                    | str replace --regex "^/dev/" ""
+                )
+                let want = $s.disk | str trim | str replace --regex "^/dev/" ""
+                if $typed != $want {
+                    print $"confirmation '($typed)' != '($want)' — nothing ran"
+                    $rows = (rows-for $s)
+                    continue
+                }
             }
+            if (in-iso) {
+                # persist answers so a reboot back into the ISO resumes them
+                try {
+                    mkdir (tgt etc alx)
+                    {
+                        hostname: $s.hostname
+                        swap: $s.swap
+                        user: $s.user
+                        disk: $s.disk
+                    } | to nuon | save -f (tgt etc alx iso.nuon)
+                } catch {|_|
+                    # /mnt not mounted yet (early queue) — nothing to persist
+                }
+            }
+            collect-passwords $ids $s.user
+            launch-seq $ids $s
         }
         $rows = (rows-for $s)
     }
 }
 
 def main [
-    --check,              # one-shot status table, no TUI
-    --plan: string = "",  # print what apply would do for one task id
-    --run: string = "",   # internal: execute one task's plan (the TUI spawns this detached)
+    --check,                 # one-shot status table, no TUI
+    --plan: string = "",     # print what apply would do for one task id
+    --run: string = "",      # internal: execute one task's plan (the TUI spawns this detached)
+    --run-seq: string = "",  # internal: run ids in order, stop on first failure (one detached process)
     --hostname: string = "",
     --swap: int = -1,
-    --user: string = ""
+    --user: string = "",
+    --disk: string = ""
 ] {
     let base = (default-settings)
     let s = (
@@ -1598,7 +2563,7 @@ def main [
             } else {
                 $swap | into string
             }
-        ) (if $user == "" { $base.user } else { $user }) $base
+        ) (if $user == "" { $base.user } else { $user }) $disk $base
     )
     if $plan != "" {
         let t = (find-task $plan)
@@ -1617,11 +2582,51 @@ def main [
             print $"unknown task '($run)'"
             exit 1
         }
+        if $run == "iso.disk" {
+            let dp = (disk-problems $s.disk)
+            if not ($dp | is-empty) {
+                print $"refusing iso.disk: ($dp | str join '; ')"
+                exit 33
+            }
+        }
         mkdir (log-dir)
         print $"== ($t.id): ($t.task)  [$((date now) | format date '%H:%M:%S')]"
         let code = (exec-plan $t $s)
         print $"== done, exit ($code)"
         $code | into string | save -f (done-file $run)
+        exit $code
+    }
+    if $run_seq != "" {
+        let ids = $run_seq | split row "," | where {|i| not ($i | is-empty) }
+        let known = (not ($ids | is-empty)) and (not ($ids | any {|i| (find-task $i) | is-empty }))
+        if not $known {
+            print $"unknown task id in --run-seq '($run_seq)' — ids: ((tasks | get id | str join ', '))"
+            exit 1
+        }
+        if ($ids | any {|i| $i == "iso.disk" }) {
+            let dp = (disk-problems $s.disk)
+            if not ($dp | is-empty) {
+                print $"refusing iso.disk: ($dp | str join '; ')"
+                exit 33
+            }
+        }
+        mkdir (log-dir)
+        mut code = 0
+        for i in $ids {
+            let t = (find-task $i)
+            rm --force (log-file $i) (done-file $i)
+            "" | save -f (log-file $i) # log exists + no .done = "running" for the TUI
+            print $"== ($i): ($t.task)  [$((date now) | format date '%H:%M:%S')]"
+            let c = (exec-plan $t $s)
+            $c | into string | save -f (done-file $i)
+            print $"== done ($i), exit ($c)"
+            $code = $c
+            if $c != 0 {
+                break
+            }
+        }
+        rm --force (pass-file) # secrets never outlive the queue
+        $code | into string | save -f (done-file "queue")
         exit $code
     }
     if $check {

@@ -1,0 +1,426 @@
+# alx engine tests — pure helpers, the ISO plan bodies, the dry-run executor,
+# and disk-problems against fake lsblk/findmnt binaries. Never touches the
+# real system: file effects land in a throwaway ALX_ROOT fixture and command
+# effects are recorded via ALX_DRY=1.
+#
+#   just test    (works from anywhere: fixtures are throwaway, no real paths touched)
+
+# --- expect helper -----------------------------------------------------------
+# failures are counted in the env so defs can bump the counter
+
+def expect [name: string, got, want] {
+    if $got == $want {
+        print $"✓ ($name)"
+    } else {
+        print $"✗ ($name): got ($got | to nuon), want ($want | to nuon)"
+        $env.ALX_TEST_FAILS = (($env.ALX_TEST_FAILS? | default 0) + 1)
+    }
+}
+
+def fail-count [] {
+    $env.ALX_TEST_FAILS? | default 0
+}
+
+# --- fixture scaffold ---------------------------------------------------------
+
+let work = (mktemp -d)
+let fx = ($work | path join "root") # ALX_ROOT: write/append/sp land here
+let bin = ($work | path join "bin") # fake lsblk/findmnt live here
+mkdir $fx $bin
+
+# fake lsblk: canned output keyed by the requested device basename ($4 = the dev)
+"#!/bin/sh
+# canned lsblk for the alx test-suite
+dev=$(basename -- \"$4\")
+case \"$dev\" in
+  okdisk|isodisk) echo 'okdisk 107374182400 disk';;
+  mntdisk) echo 'mntdisk 107374182400 disk'; echo 'mntdisk1 107269324800 part /mnt';;
+  tinydisk) echo 'tinydisk 1073741824 disk';;
+  *) exit 1;;
+esac
+" | save -f ($bin | path join "lsblk")
+
+# fake findmnt: the ISO medium is isodisk (matches the bootmnt and airootfs probes)
+"#!/bin/sh
+# canned findmnt for the alx test-suite
+case \"$*\" in
+  */run/archiso*) echo '/dev/isodisk1';;
+  *) exit 1;;
+esac
+" | save -f ($bin | path join "findmnt")
+
+chmod +x ($bin | path join "lsblk") ($bin | path join "findmnt")
+
+source ../alx.nu
+
+# --- pure helpers -------------------------------------------------------------
+
+expect "part-path nvme takes pN" (part-path "nvme0n1" 2) "/dev/nvme0n1p2"
+expect "part-path plain disk" (part-path "sda" 1) "/dev/sda1"
+expect "part-path strips /dev/" (part-path "/dev/mmcblk0" 3) "/dev/mmcblk0p3"
+
+(expect
+    "fw-map amd+amdgpu pair"
+    (fw-map ["1002:abcd"])
+    [linux-firmware-amdgpu linux-firmware-amd]
+)
+(expect
+    "fw-map mediatek realtek"
+    (fw-map ["14c3:1234" "10ec:5678"])
+    [linux-firmware-mediatek linux-firmware-realtek]
+)
+expect "fw-map unknown vendor" (fw-map ["1234:5678"]) []
+(expect
+    "fw-map dedups"
+    (fw-map ["14c3:aaaa" "14c3:bbbb"])
+    [linux-firmware-mediatek]
+)
+
+(expect
+    "detect-stage cmdline marker"
+    (
+        detect-stage {run_archiso: false, fstype: "btrfs", cmdline: "archisolabel=ARCH"}
+    )
+    "iso"
+)
+(expect
+    "detect-stage overlay"
+    (detect-stage {run_archiso: false, fstype: "overlay", cmdline: ""})
+    "iso"
+)
+(expect
+    "detect-stage booted"
+    (detect-stage {run_archiso: false, fstype: "btrfs", cmdline: "root=UUID=x"})
+    "booted"
+)
+
+# date-skew: build the HTTP date from a fixed epoch with GNU date itself
+let hdr = (^date -u -d @3600 "+%a, %d %b %Y %H:%M:%S GMT")
+expect "date-skew zero" (date-skew 3600 $hdr) 0
+expect "date-skew one second behind" (date-skew 3601 $hdr) 1
+
+# --- pw-set / user-groups against fixture files ---------------------------------
+
+mkdir ($fx | path join "etc")
+let shadow = $fx | path join "etc" | path join "shadow"
+"root:$6$rounds=100000$abc$hashvaluehere:19000:0:99999:7:::
+daemon:!:19000:0:99999:7:::
+lp:*:19000:0:99999:7:::
+" | save -f $shadow
+expect "pw-set root" (pw-set $shadow "root") true
+expect "pw-set locked !" (pw-set $shadow "daemon") false
+expect "pw-set locked *" (pw-set $shadow "lp") false
+expect "pw-set missing user" (pw-set $shadow "ghost") false
+
+let passwd = $fx | path join "etc" | path join "passwd"
+let group = $fx | path join "etc" | path join "group"
+"ua:x:1000:1000::/home/ua:/usr/bin/nu
+" | save -f $passwd
+"root:x:0:
+wheel:x:985:ua,root
+ua:x:1000:
+realtime:x:984:ua
+" | save -f $group
+(expect
+    "user-groups primary+secondary"
+    (user-groups $passwd $group "ua" | sort)
+    [realtime, ua, wheel]
+)
+expect "user-groups missing user" (user-groups $passwd $group "ghost") []
+
+expect "needs-passwd yes" (needs-passwd ["iso.fs" "iso.passwd"]) true
+expect "needs-passwd sshd-only" (needs-passwd ["iso.sshd"]) true
+expect "needs-passwd no" (needs-passwd ["iso.fs" "iso.mount"]) false
+
+# --- settings validation ---------------------------------------------------------
+
+let base = {
+    hostname: "fallback-host"
+    swap: 8
+    user: "ua"
+    disk: ""
+}
+
+let v = (settings-from "my-new-host" "16" "ua2" "/dev/nvme0n1" $base)
+expect "settings valid host" $v.hostname "my-new-host"
+expect "settings swap int" $v.swap 16
+expect "settings user" $v.user "ua2"
+expect "settings disk strips /dev/" $v.disk "nvme0n1"
+let bad = (settings-from "not valid!" "9999" "1bad" "" $base)
+expect "settings bad host falls back" $bad.hostname "fallback-host"
+expect "settings huge swap falls back" $bad.swap 8
+expect "settings bad user falls back" $bad.user "ua"
+expect "settings empty disk falls back" $bad.disk ""
+
+# --- fstab-gaps (shared by storage.fstab + iso.fstab) -----------------------------
+
+with-env {ALX_ROOT: $fx} {
+    let fstab = (sp etc fstab)
+    let subvol_lines = ($SUBVOLS | each {|s|
+        $"UUID=x /mnt btrfs noatime,compress=zstd:1,subvol=/($s) 0 0"
+    })
+    ($subvol_lines | str join "\n") + "\nUUID=esp /boot vfat rw,relatime 0 2\n/swap/swapfile none swap defaults 0 0\n"
+        | save -f $fstab
+    expect "fstab complete -> no gaps" (fstab-gaps) []
+    open --raw $fstab
+        | lines
+        | where {|l| not ($l =~ "subvol=/@db") }
+        | str join "\n"
+        | $"($in)\n"
+        | save -f $fstab
+    expect "fstab missing @db" (fstab-gaps) [@db]
+    "" | save -f $fstab
+    expect "fstab empty" (fstab-gaps) ["fstab empty"]
+}
+
+# --- plan bodies (pure: build the steps, assert their text) ------------------------
+
+let ctx = {
+    s: $base
+    arch: "x86_64"
+    pkgs: []
+}
+
+let ctx_disk = {
+    s: {
+        hostname: "h"
+        swap: 8
+        user: "ua"
+        disk: "sda"
+    }
+    arch: "x86_64"
+    pkgs: []
+}
+
+let disk_plan = do (tasks-iso | where id == "iso.disk" | get 0.plan) $ctx_disk
+expect "iso.disk plan 3 steps" ($disk_plan | length) 3
+expect "iso.disk zap" ($disk_plan | get 0.sh) "sgdisk --zap-all /dev/sda"
+let zap = $disk_plan | get 1.sh
+expect "iso.disk ef00 + rest" (
+    ($zap =~ "sgdisk -n 1:0:") and ($zap =~ "1G") and ($zap =~ "ef00") and ($zap =~ "-n 2:0:0 /dev/sda")
+) true
+(expect
+    "iso.disk partprobe"
+    (($disk_plan | get 2.sh) =~ "partprobe /dev/sda")
+    true
+)
+
+let mount_cmds = do (tasks-iso | where id == "iso.mount" | get 0.plan) $ctx_disk | get sh
+expect "iso.mount 17 steps" ($mount_cmds | length) 17
+(expect
+    "iso.mount root @"
+    ("mount -o noatime,compress=zstd:1,subvol=/@ /dev/sda2 /mnt" in $mount_cmds)
+    true
+)
+expect "iso.mount home compress" (
+    "mount -o noatime,compress=zstd:1,subvol=/@home /dev/sda2 /mnt/home" in $mount_cmds
+) true
+(expect
+    "iso.mount db without compress"
+    ("mount -o subvol=/@db /dev/sda2 /mnt/db" in $mount_cmds)
+    true
+)
+(expect
+    "iso.mount snapshots without compress"
+    ("mount -o subvol=/@snapshots /dev/sda2 /mnt/.snapshots" in $mount_cmds)
+    true
+)
+(expect
+    "iso.mount swap without compress"
+    ("mount -o subvol=/@swap /dev/sda2 /mnt/swap" in $mount_cmds)
+    true
+)
+(expect
+    "iso.mount z compress"
+    (
+        "mount -o noatime,compress=zstd:1,subvol=/@z /dev/sda2 /mnt/z" in $mount_cmds
+    )
+    true
+)
+expect "iso.mount ESP" ("mount /dev/sda1 /mnt/boot" in $mount_cmds) true
+expect "iso.mount nocow db" ("chattr +C /mnt/db" in $mount_cmds) true
+expect "iso.mount mkdir includes n" (
+    $mount_cmds | any {|c| $c == "mkdir -p /mnt/{boot,g,m,o,c,x,db,home,var/log,.snapshots,swap,n}" }
+) true
+
+let strap = do (tasks-iso | where id == "iso.pacstrap" | get 0.plan) $ctx | get 0.sh
+expect "iso.pacstrap single step" ($strap =~ "^pacstrap -K /mnt ") true
+(expect
+    "iso.pacstrap bootloader"
+    (($strap =~ " limine ") and ($strap =~ " efibootmgr"))
+    true
+)
+let strap_pkgs = $strap | split row " "
+expect "iso.pacstrap wireless-regdb" ("wireless-regdb" in $strap_pkgs) true
+expect "iso.pacstrap ucode" ((ucode) in $strap_pkgs) true
+expect "iso.pacstrap extras" (
+    ["nushell" "git" "fzf" "unison" "realtime-privileges"]
+    | all {|p| $p in $strap_pkgs }
+) true
+
+let swap_plan = do (tasks-iso | where id == "iso.swap" | get 0.plan) $ctx
+(expect
+    "iso.swap rm first"
+    (($swap_plan | get 0.sh) == "rm -f /mnt/swap/swapfile")
+    true
+)
+(expect
+    "iso.swap mkswapfile 8G"
+    ($swap_plan | get 1.sh)
+    "btrfs filesystem mkswapfile --size 8G /mnt/swap/swapfile"
+)
+(expect
+    "iso.swap chmod 600"
+    ($swap_plan | get 2.sh)
+    "chmod 600 /mnt/swap/swapfile"
+)
+
+let fstab_plan = do (tasks-iso | where id == "iso.fstab" | get 0.plan) $ctx
+(expect
+    "iso.fstab overwrites"
+    ($fstab_plan | get 0.sh)
+    "genfstab -U /mnt > /mnt/etc/fstab"
+)
+(expect
+    "iso.fstab append has unless"
+    ($fstab_plan | get 1.unless)
+    "^/swap/swapfile\\s"
+)
+
+let passwd_plan = do (tasks-iso | where id == "iso.passwd" | get 0.plan) $ctx
+(expect
+    "iso.passwd chroot chpasswd"
+    ($passwd_plan | get 0.ch)
+    "chpasswd < /run/alx/passwd.txt"
+)
+(expect
+    "iso.passwd removes the secret file"
+    ($passwd_plan | get 1.ch)
+    "rm -f /run/alx/passwd.txt"
+)
+
+# --- registry invariants ----------------------------------------------------------
+
+let ids = tasks | get id
+expect "registry ids unique" (($ids | length) == ($ids | uniq | length)) true
+expect "registry every task has check+plan" (
+    tasks | all {|t| (($t.check | describe) =~ "^closure") and (($t.plan | describe) =~ "^closure") }
+) true
+expect "iso tasks registered" (tasks-iso | length) 15
+expect "iso group uniform" (tasks-iso | all {|t| $t.group == "iso" }) true
+expect "booted count" (tasks | length) 27
+
+# --- disk-problems against the fake binaries ---------------------------------------
+
+# PATH can be a colon-joined string or a list depending on the environment
+let newpath = (if ($env.PATH | describe | str starts-with "list") {
+    [$bin] ++ $env.PATH
+} else {
+    [$bin, $env.PATH]
+})
+with-env {PATH: $newpath} {
+    expect "disk-problems none chosen" (disk-problems "") ["no disk chosen (fill the DISK field)"]
+    expect "disk-problems missing device" (disk-problems "nodisk") ["/dev/nodisk does not exist"]
+    expect "disk-problems ok" (disk-problems "okdisk") []
+    expect "disk-problems iso medium" ("that is the ISO medium itself" in (disk-problems "isodisk")) true
+    expect "disk-problems mounted" (disk-problems "mntdisk" | any {|w| $w =~ "mounted partitions" }) true
+    expect "disk-problems too small" ("smaller than 20 GiB" in (disk-problems "tinydisk")) true
+}
+
+# --- exec-plan dry run --------------------------------------------------------------
+
+# ALX_ROOT routes write/append into the fixture; ALX_DRY records commands
+with-env {
+    ALX_ROOT: $fx
+    ALX_DRY: "1"
+    ALX_DRY_LOG: ($work | path join "dry.log")
+} {
+    let drylog = $work | path join "dry.log"
+    rm --force $drylog
+    let dummy = {
+        id: "unit.dummy"
+        group: "unit"
+        task: "dummy"
+        kind: "apply"
+        arch: "any"
+        does: ""
+        hint: ""
+        check: {|_| st "todo" "x" }
+        plan: {|_|
+            [
+                {sh: "echo one"}
+                {write: (sp etc dummy.conf), content: "hello\n"}
+                {append: (sp etc dummy.conf), content: "more\n", unless: "^hello"}
+                {ch: "pacman -S x"}
+                {as: "ua", sh: "whoami"}
+                {as: "ua", ch: "useradd x"}
+                {sh: "false"}
+                {sh: "echo after-fail"}
+            ]
+        }
+    }
+    let code = (exec-plan $dummy {s: $base, arch: "x86_64", pkgs: []})
+    expect "exec dry never fails" $code 0
+    let cmds = open --raw $drylog | lines
+    expect "exec dry records sh" ($cmds | get 0) "sh -c echo one"
+    expect "exec dry records write" ($cmds | any {|c| $c =~ "^write " }) true
+    expect "exec dry skips append via unless" (
+        ($cmds | any {|c| $c =~ "^append " }) and ((open --raw (sp etc dummy.conf)) == "hello\n")
+    ) true
+    expect "exec dry records ch (booted: plain sh)" ("sh -c pacman -S x" in $cmds) true
+    expect "exec dry records as" ("as ua sh -c whoami" in $cmds) true
+    expect "exec dry records as+ch" ("sudo -H -u ua sh -c useradd x" in $cmds) true
+
+    # real run: a failing step stops the plan with its exit code
+    let faildummy = {
+        id: "unit.fail"
+        group: "unit"
+        task: "fail"
+        kind: "apply"
+        arch: "any"
+        does: ""
+        hint: ""
+        check: {|_| st "todo" "x" }
+        plan: {|_|
+            [
+                {sh: "false"}
+                {write: (sp etc never.conf), content: "nope\n"}
+            ]
+        }
+    }
+    let fcode = (with-env {ALX_DRY: "0"} { exec-plan $faildummy {s: $base, arch: "x86_64", pkgs: []} })
+    expect "exec stops on failure with its code" $fcode 1
+    expect "exec stops before later steps" ((sp etc never.conf) | path exists) false
+
+    # unless ABSENT -> the append lands
+    let dummy2 = {
+        id: "unit.dummy2"
+        group: "unit"
+        task: "dummy2"
+        kind: "apply"
+        arch: "any"
+        does: ""
+        hint: ""
+        check: {|_| st "todo" "x" }
+        plan: {|_|
+            [
+                {write: (sp etc other.conf), content: "one\n"}
+                {append: (sp etc other.conf), content: "two\n", unless: "^two$"}
+            ]
+        }
+    }
+    let code2 = (exec-plan $dummy2 {s: $base, arch: "x86_64", pkgs: []})
+    expect "exec append exits 0" $code2 0
+    expect "exec append lands when unless misses" (open --raw (sp etc other.conf)) "one\ntwo\n"
+}
+
+# --- summary -------------------------------------------------------------------------
+
+let fails = (fail-count)
+if $fails == 0 {
+    print "ALL PASS"
+    exit 0
+} else {
+    print $"FAILURES: ($fails)"
+    exit 1
+}
