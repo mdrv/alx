@@ -2333,10 +2333,10 @@ def check-all [s: record] {
             running: (is-running $t.id)
             last: (read-file (done-file $t.id))
         }
-        # single compact flag column: status glyph + prio digit (the plugin
-        # splits the table width evenly across columns, so fewer columns =
-        # more room for the task name)
-        $row | insert flag $"((status-cell $row))($t.prio? | default '')"
+        # the tui table splits width EVENLY across columns and has no size
+        # control, so the flag rides inside the task string and the table
+        # shows a single column (full record survives submit — verified)
+        $row | update task $"((status-cell $row))($t.prio? | default '') ($t.task)"
     }
 }
 
@@ -2379,7 +2379,7 @@ def plan-lines [t: record, s: record] {
 def task-info [row: record] {
     let t = find-task ($row.id? | default "")
     mut out = [
-        $"($row.task? | default ($row.id? | default '?'))"
+        $"($t.task? | default ($row.task? | default ($row.id? | default '?'))) ($row.prio? | default '')"
         $"kind: ($row.kind? | default '?')   state: ($row.state? | default '?')   prio: ($row.prio? | default '?')   ($row.detail? | default '')"
         ""
         $"apply does: ($row.does? | default '')"
@@ -2552,10 +2552,7 @@ def build [rows: list<any>, s: record] {
     | tui split --vertical --sizes [3 1fr] [
         (tui split --sizes $cols $boxes)
         (tui split --sizes [66 1fr] [
-            (tui table --id tasks --title "flag: ✓ done ◐ part ✗ todo » run · digit = prio 1 gate 2 core 3 boot 4 extra 5 last" --multi --columns [
-                flag
-                task
-            ])
+            (tui table --id tasks --title "✓ done · ◐ part · ✗ todo · » run · prio digit: 1 gate 2 core 3 boot 4 extra 5 last" --multi --columns [task])
             (tui split --vertical --sizes [1fr 12] [
                 (tui preview --id info --title "task" --from tasks {|row| task-info $row })
                 (tui log --id outlog --title "output" --max-lines 500 --from tasks {|row| log-lines $row.id })

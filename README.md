@@ -58,8 +58,10 @@ lines never leak through.
 the TUI opens (lsblk candidates with size/model; the ISO medium is hidden;
 mounted or <20 GiB disks are flagged in the note column; `s`/`q` skips and
 leaves the DISK textbox editable). `ALX_DISK` still bypasses the prompt.
-The tasks table shows one compact `flag` column — status glyph
-(✓ done ◐ part ✗ todo » run) plus a prio digit: `1` gate (preflights, wifi),
+The tasks table is a single column; each task name carries a flag prefix
+(status glyph ✓ done ◐ part ✗ todo » run, then a prio digit) — the tui
+plugin splits width evenly across columns with no size control, so one
+column is what gives the task name the full table. The prio digit: `1` gate (preflights, wifi),
 `2` core (ISO build steps, base config, storage, mirrors before pacstrap),
 `3` boot (bootloader), `4` extra (snapshots, mdrv; mirrors when booted),
 `5` last (passwd/sshd/finish; sshd optional). Rows stay in execution
