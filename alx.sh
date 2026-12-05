@@ -62,27 +62,48 @@ if [ -d /run/archiso ]; then
 fi
 
 if ! command -v nu >/dev/null 2>&1; then
-	echo "alx: installing nushell (pacman -Syu: a bare -Sy is a partial upgrade —"
-	echo "     on a pinned live env whose repo moved on, nushell's deps cannot resolve)…"
-	if [ "$(id -u)" -eq 0 ]; then
-		pacman -Syu --needed --noconfirm nushell ||
-			pacman -Sy --needed --noconfirm nushell
-	else
-		sudo pacman -Syu --needed --noconfirm nushell ||
-			sudo pacman -Sy --needed --noconfirm nushell
-	fi || {
-		echo "alx: pacman could not install nushell." >&2
-		echo "     on a brand-new system run:  pacman-key --init && pacman-key --populate archlinux" >&2
-		exit 1
-	}
+	NU_BIN=""
+	# Preferred on x86_64: the static musl build. ~90 MB once, no repo
+	# sync, no keyring, and no -Syu pulling kernel+firmware (300+ MB) just
+	# to satisfy a dependency dance on a pinned live env.
+	if [ "$(uname -m)" = x86_64 ]; then
+		NU_URL="${ALX_NU_URL:-https://github.com/nushell/nushell/releases/download/0.117.0/nu-0.117.0-x86_64-unknown-linux-musl.tar.gz}"
+		echo "alx: fetching the static nushell (musl) — no pacman needed…"
+		if curl -fSL --retry 3 -o "$cache/nu.tar.gz" "$NU_URL" &&
+			tar -xzf "$cache/nu.tar.gz" -C "$cache"; then
+			NU_BIN=$(echo "$cache"/nu-*/nu)
+			chmod +x "$NU_BIN"
+			rm -f "$cache/nu.tar.gz"
+		else
+			echo "alx: static nushell download failed — falling back to pacman."
+		fi
+	fi
+	if [ -z "$NU_BIN" ]; then
+		echo "alx: installing nushell (pacman -Syu: a bare -Sy is a partial upgrade —"
+		echo "     on a pinned live env whose repo moved on, nushell's deps cannot resolve)…"
+		if [ "$(id -u)" -eq 0 ]; then
+			pacman -Syu --needed --noconfirm nushell ||
+				pacman -Sy --needed --noconfirm nushell
+		else
+			sudo pacman -Syu --needed --noconfirm nushell ||
+				sudo pacman -Sy --needed --noconfirm nushell
+		fi || {
+			echo "alx: pacman could not install nushell." >&2
+			echo "     on a brand-new system run:  pacman-key --init && pacman-key --populate archlinux" >&2
+			exit 1
+		}
+		NU_BIN="nu"
+	fi
+else
+	NU_BIN="nu"
 fi
 
 # The TUI needs a real terminal on stdin. Under `curl … | sh` stdin is the
 # script pipe (already consumed), so re-attach it to the controlling tty —
 # otherwise key presses leak to the outer shell and the TUI never sees them.
 if [ "$(id -u)" -eq 0 ]; then
-	if [ -t 0 ] || [ -r /dev/tty ]; then exec nu "$cache/alx.nu" "$@" < /dev/tty
+	if [ -t 0 ] || [ -r /dev/tty ]; then exec "$NU_BIN" "$cache/alx.nu" "$@" < /dev/tty
 	else echo "alx: no terminal attached — run alx from a real console." >&2; exit 1; fi
 fi
-if [ -t 0 ] || [ -r /dev/tty ]; then exec sudo nu "$cache/alx.nu" "$@" < /dev/tty
+if [ -t 0 ] || [ -r /dev/tty ]; then exec sudo "$NU_BIN" "$cache/alx.nu" "$@" < /dev/tty
 else echo "alx: no terminal attached — run alx from a real console." >&2; exit 1; fi

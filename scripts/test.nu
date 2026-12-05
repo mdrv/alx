@@ -524,6 +524,65 @@ with-env {PATH: $newpath} {
     (pick-dev {action: "submit", selected: {dev: "/dev/vda"}})
     "/dev/vda"
 )
+expect "fstab-default-keep 13" (fstab-default-keep | length) 13
+
+# --- preferences: scaffold file + pref-driven plans -------------------------
+with-env {ALX_ROOT: $fx} {
+    # no prefs file yet -> defaults
+    expect "pref default keymap" (pref (prefs-load) "keymap" "us") "us"
+    expect "pref default keep empty" (pref (prefs-load) "keep-mounts" []) []
+
+    # write a prefs file by hand (what the scaffold / TUI would produce)
+    mkdir ($fx | path join "etc" "alx")
+    {
+        hostname: "pc-baru"
+        swap: 16
+        keymap: "de"
+        extra-locales: ["id_ID.UTF-8 UTF-8"]
+        keep-mounts: ["/" "/home"]
+    }
+    | to nuon
+    | save -f ($fx | path join "etc" "alx" "prefs.nuon")
+
+    expect "pref reads keymap" (pref (prefs-load) "keymap" "us") "de"
+    expect "prefs-load merges fields" (prefs-load | get hostname) "pc-baru"
+
+    # vconsole plan writes the pref keymap
+    let vc = (find-task "base.vconsole")
+    expect "vconsole plan uses prefs" (
+        (do $vc.plan null | get 0.content) == "KEYMAP=de\n"
+    ) true
+
+    # locale plan gains one append step per extra locale
+    let loc = (find-task "base.locale")
+    let loc_steps = (do $loc.plan null)
+    expect "locale plan 5 steps" ($loc_steps | length) 5
+    expect "locale extra step" (
+        ($loc_steps | get 2.append) =~ "locale.gen"
+    ) true
+    expect "locale extra content" (($loc_steps | get 2.content) =~ "id_ID") true
+
+    # mount picker prefills: keep-mounts marks only the listed targets
+    let rows = (
+        fstab-rows
+        | each {|r| $r | update keep ($r.target in (pref (prefs-load) "keep-mounts" [])) }
+    )
+    expect "picker prefill root" (($rows | where {|r| $r.target == "/" } | get 0.keep)) true
+    expect "picker prefill db off" (($rows | where {|r| $r.target == "/db" } | get 0.keep)) false
+    expect "picker prefill z off" (($rows | where {|r| $r.target == "/z" } | get 0.keep)) false
+}
+
+# boot.limine-conf: resolvable root -> the write step; unresolvable (fresh
+# ISO before iso.mount) -> the guard step explaining what to do
+let lc = (find-task "boot.limine-conf")
+let lc_plan = (do $lc.plan null)
+if ($lc_plan | get 0.sh? | default "") =~ "iso.mount has not run" {
+    expect "limine guard explains" true true
+} else {
+    expect "limine writes rootflags" (
+        (($lc_plan | get 0.content) =~ "rootflags=subvol=@")
+    ) true
+}
 (expect
     "pick-dev from list"
     (pick-dev {action: "submit", selected: [{dev: "/dev/sda"}]})

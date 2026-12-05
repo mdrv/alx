@@ -11,7 +11,10 @@ curl -fsSL https://mdrv.github.io/alx/alx.sh | sh
 ```
 
 No `git`, no clone: the script downloads `alx.nu`, installs nushell if it is missing
-and runs the checklist as root. On the ISO it first enlarges the cowspace so nushell
+and runs the checklist as root. Nushell comes from the **static musl build**
+(x86_64, ~90 MB from GitHub releases — no repo sync, no keyring, no `-Syu`
+pulling kernel+firmware; override with `ALX_NU_URL`), falling back to pacman
+when the download fails or on non-x86_64. On the ISO it first enlarges the cowspace so nushell
 fits. Run it again any time — every task is checked first, so finished work is simply
 reported as `✓ done`; after a reboot back into the ISO your answers are restored from
 `/mnt/etc/alx/iso.nuon` and the remaining tasks resume where they stopped.

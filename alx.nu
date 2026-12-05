@@ -493,15 +493,17 @@ def tasks-base [] {
                 let gen = (tgt etc locale.gen)
                 let en = (has-line $gen "^en_US.UTF-8 UTF-8")
                 let ja = (has-line $gen "^ja_JP.UTF-8 UTF-8")
+                let extra = (pref (prefs-load) "extra-locales" [])
+                let missing = $extra | where {|l| not (has-line $gen $"^($l)") } | length
                 let conf = (read-file (tgt etc locale.conf))
-                if $en and $ja and ($conf =~ "LANG=en_US.UTF-8") {
-                    st "done" "en_US.UTF-8 + ja_JP.UTF-8"
+                if $en and $ja and $missing == 0 and ($conf =~ "LANG=en_US.UTF-8") {
+                    st "done" $"en_US.UTF-8 + ja_JP.UTF-8 + ($extra | length) extra"
                 } else {
-                    st "todo" $"en=($en) ja=($ja) locale.conf='($conf)'"
+                    st "todo" $"en=($en) ja=($ja) missing-extra=($missing) locale.conf='($conf)'"
                 }
             }
             plan: {|_|
-                [
+                mut steps: list<any> = [
                     {
                         append: (tgt etc locale.gen)
                         content: "en_US.UTF-8 UTF-8\n"
@@ -512,34 +514,48 @@ def tasks-base [] {
                         content: "ja_JP.UTF-8 UTF-8\n"
                         unless: "^ja_JP.UTF-8 UTF-8"
                     }
-                    {
+                ]
+                let extra = (pref (prefs-load) "extra-locales" [])
+                for loc in $extra {
+                    $steps = ($steps ++ [
+                        {
+                            append: (tgt etc locale.gen)
+                            content: $"($loc)\n"
+                            unless: $"^($loc)"
+                        }
+                    ])
+                }
+                $steps = ($steps
+                    | append {
                         write: (tgt etc locale.conf)
                         content: "LANG=en_US.UTF-8\n"
                     }
-                    {ch: "locale-gen"}
-                ]
+                    | append {ch: "locale-gen"})
+                $steps
             }
         }
         {
             id: "base.vconsole"
             group: "base"
-            task: "vconsole KEYMAP=us"
+            task: "vconsole keymap"
             kind: "apply"
             arch: "any"
-            does: "write /etc/vconsole.conf"
+            does: "write /etc/vconsole.conf — KEYMAP from prefs (edit in the task details form, default us)"
             hint: ""
             check: {|_|
-                if (has-line (tgt etc vconsole.conf) "^KEYMAP=us") {
-                    st "done" "us"
+                let km = (pref (prefs-load) "keymap" "us")
+                if (has-line (tgt etc vconsole.conf) $"^KEYMAP=($km)") {
+                    st "done" $km
                 } else {
-                    st "todo" "missing"
+                    st "todo" $"want ($km)"
                 }
             }
             plan: {|_|
+                let km = (pref (prefs-load) "keymap" "us")
                 [
                     {
                         write: (tgt etc vconsole.conf)
-                        content: "KEYMAP=us\n"
+                        content: $"KEYMAP=($km)\n"
                     }
                 ]
             }
@@ -1173,6 +1189,17 @@ def tasks-boot [] {
                 # findmnt prints btrfs sources as /dev/vda2[/@] — blkid cannot
                 # parse that; the UUID column handles it (same trick as subvol-z)
                 let uuid = (q [findmnt -no UUID $rootdev])
+                # fallback: strip the [/subvol] off the SOURCE and ask blkid
+                let uuid = (if ($uuid | is-empty) {
+                    let src = q [findmnt -no SOURCE $rootdev] | str replace --regex "\\[.*\\]" ""
+                    if ($src | is-empty) {
+                        ""
+                    } else {
+                        q [blkid -s UUID -o value $src]
+                    }
+                } else {
+                    $uuid
+                })
                 let entry = [
                     "timeout: 1"
                     "default_entry: 1"
@@ -1190,7 +1217,7 @@ def tasks-boot [] {
                 if ($uuid | is-empty) {
                     [
                         {
-                            sh: "echo 'alx: cannot resolve the root UUID (findmnt -no UUID) — refusing to write a broken limine.conf'; exit 1"
+                            sh: "echo 'alx: no root UUID yet — findmnt/blkid cannot see the target (iso.mount has not run on this boot?). Mount the target first or re-run the queue from the top, then run boot.limine-conf again. Refusing to write limine.conf with an empty root=UUID.'; exit 1"
                         }
                     ]
                 } else [
@@ -2234,6 +2261,98 @@ def or-default [v: string, d: string] {
     if ($t | is-empty) { $d } else { $t }
 }
 
+# ---------- preferences ----------
+# scaffolded on first run and safe to edit by hand between runs. Lives in
+# the target (/mnt/etc/alx/iso.nuon on the ISO, /etc/alx/prefs.nuon once
+# booted) so the installed system inherits it; a mirror on the SSD cache
+# (n/alx/prefs.nuon) survives reboot-back-into-ISO and is merged too.
+def prefs-path [] {
+    if (in-iso) {
+        tgt etc alx iso.nuon
+    } else {
+        sp etc alx prefs.nuon
+    }
+}
+
+def prefs-load [] {
+    let ssd = (if (in-iso) and ("/run/alx-ssd/n/alx/prefs.nuon" | path exists) {
+        "/run/alx-ssd/n/alx/prefs.nuon"
+    } else {
+        ""
+    })
+    let sources = (
+        [
+            $ssd
+            (prefs-path)
+        ]
+        | where {|p| not ($p | is-empty) }
+        | where {|p| $p | path exists }
+    )
+    mut p = {}
+    for f in $sources {
+        let rec = (try { open $f } catch { {} })
+        $p = ($p | merge $rec)
+    }
+    $p
+}
+
+def prefs-save [p: record] {
+    let f = (prefs-path)
+    mkdir ($f | path dirname)
+    $p | to nuon | save -f $f
+    # mirror onto the SSD cache when it is bound (survives reboot-to-ISO)
+    let m = "/run/alx-ssd/n/alx"
+    if ($m | path exists) {
+        try {
+            mkdir $m
+            $p | to nuon | save -f ($m | path join prefs.nuon)
+        } catch {|_|
+
+        }
+    }
+}
+
+def prefs-save-settings [s: record] {
+    try {
+        prefs-save ((prefs-load) | merge {
+            hostname: $s.hostname
+            swap: $s.swap
+            user: $s.user
+            disk: $s.disk
+        })
+    } catch {|_|
+
+    }
+}
+
+def pref [p: record, field: string, default] {
+    if $field in $p {
+        $p | get $field
+    } else {
+        $default
+    }
+}
+
+# the 13 mounts that belong in the target fstab by default (binds are
+# runtime-only and live on the SSD, not in fstab)
+def fstab-default-keep [] {
+    [
+        "/"
+        "/home"
+        "/db"
+        "/var/log"
+        "/.snapshots"
+        "/swap/swapfile"
+        "/boot"
+        "/g"
+        "/m"
+        "/o"
+        "/c"
+        "/x"
+        "/z"
+    ]
+}
+
 def default-settings [] {
     let host = (
         if (in-iso) { "archlinux" } else { or-default (read-file (sp etc hostname)) "archlinux" }
@@ -2245,18 +2364,13 @@ def default-settings [] {
         user: $user
         disk: ""
     }
-    if (in-iso) {
-        # answers persisted by a previous ISO session (resume after reboot)
-        let f = (tgt etc alx iso.nuon)
-        if ($f | path exists) {
-            let p = (try { open $f } catch { {} })
-            $d = {
-                hostname: (or-default ($p.hostname? | default "" | into string) $d.hostname)
-                swap: (int-or ($p.swap? | default "" | into string) $d.swap)
-                user: (or-default ($p.user? | default "" | into string) $d.user)
-                disk: (or-default ($p.disk? | default "" | into string) $d.disk)
-            }
-        }
+    # persisted preferences (previous session, same or previous boot)
+    let p = (prefs-load)
+    $d = {
+        hostname: (or-default ((pref $p "hostname" "") | into string) $d.hostname)
+        swap: (int-or ((pref $p "swap" "") | into string) $d.swap)
+        user: (or-default ((pref $p "user" "") | into string) $d.user)
+        disk: (or-default ((pref $p "disk" "") | into string) $d.disk)
     }
     {
         hostname: (or-default ($env.ALX_HOSTNAME? | default "") $d.hostname)
@@ -2525,7 +2639,7 @@ def summary [rows: list<any>] {
     let done = $rows | where state == "done" | length
     let run = $rows | where running == true | length
     let tail = if $run > 0 { $" · ($run) running" } else { "" }
-    $"($done)/($total) done · ($total - $done) left($tail)   enter: run · space: pick · r: recheck · /: filter · q: quit"
+    $"($done)/($total) done · ($total - $done) left($tail)   enter: details · x: run checked · space: pick · r: recheck · /: filter · q: quit"
 }
 
 def build [rows: list<any>, s: record] {
@@ -2562,7 +2676,16 @@ def build [rows: list<any>, s: record] {
     | tui search --id q --bind / --title "filter"
     | tui label --id foot --status (summary $rows)
     | tui bind enter {|state|
-        # the table's checked rows (multi), else the highlighted one
+        # enter = details of the highlighted task (form + plan, not a run)
+        let one = $state.values.tasks?.row? | default []
+        if ($one | is-empty) or ($one | describe | str starts-with "table") {
+            null
+        } else {
+            {action: details, selected: [$one]}
+        }
+    }
+    | tui bind x {|state|
+        # x = run: the checked rows, else the highlighted one
         let checked = $state.values.tasks?.checked? | default []
         if ($checked | is-empty) {
             let one = $state.values.tasks?.row? | default []
@@ -2719,7 +2842,15 @@ def disk-tui [] {
 }
 
 def mounts-tui [] {
-    fstab-rows
+
+    # remember the last selection: prefs.keep-mounts pre-checks the rows
+    let keep = (pref (prefs-load) "keep-mounts" [])
+    let rows = (if ($keep | is-empty) {
+        fstab-rows
+    } else {
+        fstab-rows | each {|r| $r | update keep ($r.target in $keep) }
+    })
+    $rows
     | tui split --sizes [1fr] [
         (
             tui table --id mounts --multi --columns [target src fs] --title "mounts kept in fstab — space toggles, enter accepts"
@@ -2731,6 +2862,70 @@ def mounts-tui [] {
         {action: submit, selected: ($state.values.mounts.checked)}
     }
     | tui run --dialog --size [100 24]
+}
+
+# the fstab keep flow: show the picker (prefilled from prefs), write the
+# keep file, remember the selection in prefs; empty selection = defaults
+def fstab-keep-flow [] {
+    rm -f /run/alx/fstab-keep.nuon
+    let m = (mounts-tui)
+    let raw = $m.selected? | default []
+    let sel = (if (($raw | describe) | str starts-with "list") {
+        $raw | where {|x| not ($x.target? | is-empty) } | get target
+    } else {
+        []
+    })
+    let keep = (if ($sel | is-empty) {
+        pref (prefs-load) "keep-mounts" []
+    } else {
+        $sel
+    })
+    let keep = (if ($keep | is-empty) {
+        fstab-default-keep
+    } else {
+        $keep
+    })
+    mkdir /run/alx
+    $keep | each {|t| $'"($t)"' } | str join "\n" | save -f /run/alx/fstab-keep.nuon
+    prefs-save ((prefs-load) | upsert keep-mounts $keep)
+    $keep
+}
+
+# enter on a task row: its details, plan preview, and a small form where a
+# task has editable options (keymap, extra locales, disk confirmation).
+# enter submits (runs the task), q goes back.
+def details-tui [row: record, s: record] {
+    mut form = []
+    if $row.id == "base.vconsole" {
+        $form = ($form ++ [
+            (tui textbox --id keymap --title "KEYMAP" --value (pref (prefs-load) "keymap" "us"))
+        ])
+    }
+    if $row.id == "base.locale" {
+        $form = ($form ++ [
+            (tui textbox --id locales --title "extra locales (space separated)" --value (
+                (pref (prefs-load) "extra-locales" []) | str join " "
+            ))
+        ])
+    }
+    if $row.id == "iso.disk" {
+        $form = ($form ++ [
+            (tui textbox --id confirm --title $"type ($s.disk) to confirm" --value "")
+        ])
+    }
+    let inner = (if ($form | is-empty) {
+        (tui preview --id plan --title $"($row.id) — what would run" {|r| task-info $r })
+    } else {
+        (tui split --vertical --sizes [1 1fr] [
+            (tui split --sizes [1fr] $form)
+            (tui preview --id plan --title $"($row.id) — what would run" {|r| task-info $r })
+        ])
+    })
+    $row
+    | tui split --sizes [1fr] [$inner]
+    | tui label --status "enter: run this task (form applies first) · q: back"
+    | tui bind q {|_| {action: quit} }
+    | tui run --dialog --size [100 26]
 }
 
 def confirm-tui [picked: list<any>, s: record] {
@@ -2799,6 +2994,39 @@ def launch-seq [ids: list<string>, s: record] {
     ^sh -c $cmd | ignore
 }
 
+# everything that happens between "picked" and "running": gates, disk
+# safety (typed = the confirmation string; "" = skip the check), prefs
+# persistence, fstab keep flow, passwords, sequential launch
+def launch-checked [ids: list<string>, s: record, typed: string] {
+    if (in-iso) {
+        let bad = (gate-refusals)
+        if not ($bad | is-empty) {
+            print ($bad | each {|l| $"GATE: ($l)" } | str join "\n")
+            return
+        }
+    }
+    let wiping = $ids | any {|i| $i == "iso.disk" }
+    if $wiping {
+        let dp = (disk-problems $s.disk)
+        if not ($dp | is-empty) {
+            print $"disk unsafe: ($dp | str join '; ')"
+            return
+        }
+        let want = $s.disk | str trim | str replace --regex "^/dev/" ""
+        if $typed != $want {
+            print $"confirmation '($typed)' != '($want)' — nothing ran"
+            return
+        }
+    }
+    prefs-save-settings $s
+    if "iso.fstab" in $ids {
+        let keep = (fstab-keep-flow)
+        print $"fstab keep: ($keep | str join ' ')"
+    }
+    collect-passwords $ids $s.user
+    launch-seq $ids $s
+}
+
 def tui-main [] {
     mut s = (default-settings)
     # ISO stage: ask for the target disk up front with a picker — an empty
@@ -2807,6 +3035,20 @@ def tui-main [] {
         let dev = (pick-dev (disk-tui))
         if not ($dev | is-empty) {
             $s = ($s | update disk $dev)
+            prefs-save-settings $s
+        }
+    }
+    # scaffold the prefs file so it can be edited between runs
+    if not (prefs-path | path exists) {
+        try {
+            prefs-save ((prefs-load) | merge {
+                hostname: $s.hostname
+                swap: $s.swap
+                user: $s.user
+                disk: $s.disk
+            })
+        } catch {|_|
+
         }
     }
     mut rows = (rows-for $s)
@@ -2818,6 +3060,45 @@ def tui-main [] {
                 null
             }
         })
+        if $r.action == "details" {
+            # enter opened one task's details/form
+            $s = (settings-from-state $r)
+            let row = $r.selected | first
+            if $row.id == "iso.fstab" {
+                # the form for fstab IS the mounts picker; launch-checked
+                # runs the keep flow itself
+                launch-checked ["iso.fstab"] $s ""
+            } else {
+                let d = (details-tui $row $s)
+                if $d.action == "submit" {
+                    mut p = (prefs-load)
+                    let km = $d.keymap? | default "" | str trim
+                    if not ($km | is-empty) {
+                        $p = ($p | upsert keymap $km)
+                    }
+                    let locs = (
+                        $d.locales?
+                        | default ""
+                        | str trim
+                        | split row " "
+                        | where {|x| not ($x | is-empty) }
+                    )
+                    if not ($locs | is-empty) {
+                        $p = ($p | upsert extra-locales $locs)
+                    }
+                    prefs-save $p
+                    let typed = (
+                        $d.confirm?
+                        | default ""
+                        | str trim
+                        | str replace --regex "^/dev/" ""
+                    )
+                    launch-checked [$row.id] $s $typed
+                }
+            }
+            $rows = (rows-for $s)
+            continue
+        }
         if $r.action != "submit" {
             break
         }
@@ -2834,78 +3115,15 @@ def tui-main [] {
             continue
         }
         let ids = $picked | get id
-        if (in-iso) {
-            let bad = (gate-refusals)
-            if not ($bad | is-empty) {
-                print ($bad | each {|l| $"GATE: ($l)" } | str join "\n")
-                $rows = (rows-for $s)
-                continue
-            }
-        }
-        let wiping = $ids | any {|i| $i == "iso.disk" }
-        if $wiping {
-            let dp = (disk-problems $s.disk)
-            if not ($dp | is-empty) {
-                print $"disk unsafe: ($dp | str join '; ')"
-                $rows = (rows-for $s)
-                continue
-            }
-        }
         let c = (confirm-tui $picked $s)
         if $c.action == "submit" and not ($c.selected | is-empty) {
-            if $wiping {
-                let typed = (
-                    $c.values.confirm?
-                    | default ""
-                    | str trim
-                    | str replace --regex "^/dev/" ""
-                )
-                let want = $s.disk | str trim | str replace --regex "^/dev/" ""
-                if $typed != $want {
-                    print $"confirmation '($typed)' != '($want)' — nothing ran"
-                    $rows = (rows-for $s)
-                    continue
-                }
-            }
-            if (in-iso) {
-                # persist answers so a reboot back into the ISO resumes them
-                try {
-                    mkdir (tgt etc alx)
-                    {
-                        hostname: $s.hostname
-                        swap: $s.swap
-                        user: $s.user
-                        disk: $s.disk
-                    } | to nuon | save -f (tgt etc alx iso.nuon)
-                } catch {|_|
-                    # /mnt not mounted yet (early queue) — nothing to persist
-                }
-            }
-            if (in-iso) and ("iso.fstab" in $ids) {
-                rm -f /run/alx/fstab-keep.nuon
-                let m = (mounts-tui)
-                if $m.action? == "submit" {
-                    let raw = $m.selected? | default []
-                    let sel = (
-                        if (($raw | describe) | str starts-with "list") {
-                            $raw | where {|x| not ($x.target? | is-empty) } | get target
-                        } else {
-                            []
-                        }
-                    )
-                    if not ($sel | is-empty) {
-                        mkdir /run/alx
-                        $sel | each {|t| $'"($t)"' } | str join "\n" | save -f /run/alx/fstab-keep.nuon
-                        print $"fstab keep: ($sel | str join ' ')"
-                    } else {
-                        print "fstab: nothing selected — default keep (13 core mounts, no SSD binds)"
-                    }
-                } else {
-                    print "fstab: defaults (13 core mounts, no SSD binds)"
-                }
-            }
-            collect-passwords $ids $s.user
-            launch-seq $ids $s
+            let typed = (
+                $c.values.confirm?
+                | default ""
+                | str trim
+                | str replace --regex "^/dev/" ""
+            )
+            launch-checked $ids $s $typed
         }
         $rows = (rows-for $s)
     }
