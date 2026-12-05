@@ -29,8 +29,8 @@ the `iso.*` tasks; on an installed system it shows the post-install ones.
 | --------- | ----- | ------------------------------------------------------------------------------------------------------------- |
 | preflight | ISO   | clock (HTTP-Date skew), network, UEFI 64-bit, RAM — hard gates, the TUI refuses to start past them            |
 | iso       | ISO   | disk pick¹, partition (sgdisk: ESP 1 GiB + rest), fs (labels `ESP`/`ALX`), 12 subvolumes, mounts with         |
-|           |       | final options, swapfile (`btrfs mkswapfile`), firmware vendor scan → editable list, pacstrap, fstab           |
-|           |       | (`genfstab -U`), root/user password, optional sshd, unmount + reboot hint                                     |
+|           |       | final options, swapfile (`btrfs mkswapfile`), firmware vendor scan → editable list, SSD pacman cache², fstab  |
+|           |       | (genfstab → mount picker³), root/user password, optional sshd, unmount + reboot hint                          |
 | base      | boot  | pacman-key, hostname, timezone, locale, vconsole, user + groups, sudoers (`%wheel`), NetworkManager,          |
 |           |       | base packages, firmware¹, passwords¹, wifi¹                                                                   |
 | storage   | boot  | swapfile, `/etc/fstab`¹, fstab mount options¹, `/db` NOCOW, subvolume `@z`, data roots `/g /m /n /o /c /x /z` |
@@ -43,6 +43,14 @@ the `iso.*` tasks; on an installed system it shows the post-install ones.
 disks with mounted partitions, disks under 20 GiB — and asks you to re-type the device
 name before wiping. Passwords are typed hidden, stashed in tmpfs (`/run/alx`, mode
 0600), fed to `chpasswd` through stdin inside the chroot and deleted right after.
+
+² `iso.cache` scans partitions for `n/pacman/x86_64/{pkg,sync}` and binds the
+external SSD into `/mnt` so pacstrap reads/writes your persistent cache; `alx.sh`
+offers the same bind for the live env before installing nushell (default yes).
+³ the fstab step no longer trusts `genfstab` blindly: before the queue runs, a
+TUI table lists the planned mounts (13 core checked, SSD binds unchecked) and
+only the kept lines are written to `/mnt/etc/fstab`; headless `--run-seq` uses
+the same default keep, so unexpected genfstab lines never leak through.
 
 The ISO layout is fixed by design: GPT, ESP 1 GiB at `/boot`, btrfs root with
 `@ @home @db @log @snapshots @swap @g @m @o @c @x @z`, `Asia/Jakarta`, `en_US.UTF-8` +
