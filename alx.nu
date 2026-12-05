@@ -3007,7 +3007,7 @@ def main [
         try {
             tui-main
         } catch {|e|
-            print $"the TUI needs a real terminal (or use --check): ($e.msg)"
+            print $"the TUI needs a real terminal — run with --check for a read-only look. error: ($e.msg)"
             exit 1
         }
     }
