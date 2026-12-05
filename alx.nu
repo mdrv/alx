@@ -1470,6 +1470,58 @@ def tasks-mdrv [] {
 # ---------- ISO-stage helpers + tasks ----------
 
 # reasons a disk is unsafe to wipe; empty list = safe
+# the disk the ISO booted from (/dev/... or "" elsewhere): what bootmnt
+# sits on — sdb1 -> sdb, loop0 -> loop (copytoram runs airootfs from RAM)
+def iso-medium [] {
+    let src = (if (q [findmnt -n -o SOURCE /run/archiso/bootmnt] | is-empty) {
+        q [findmnt -n -o SOURCE /run/archiso]
+    } else {
+        q [findmnt -n -o SOURCE /run/archiso/bootmnt]
+    })
+    $src | str replace --regex "\\d+$" ""
+}
+
+# candidate disks for the pre-TUI picker: real disks only, never the ISO
+# medium, never loop/rom; note flags what disk-problems would refuse
+def disk-choices [] {
+    let iso = (iso-medium)
+    let raw = q [lsblk --json --paths -o "NAME,SIZE,TYPE,MODEL,MOUNTPOINT"] | from json
+    let devs = $raw | get blockdevices? | default []
+    mut out = []
+    for d in (
+        $devs
+        | where {|x| ($x.type? | default "") == "disk" and ($x.name? | default "") != $iso }
+    ) {
+        let mounts = ($d.children? | default [] | each {|k|
+            $k.mountpoint? | default ""
+        } | where {|m| not ($m | is-empty) })
+        let toks = (
+            q [lsblk -nb -o SIZE $d.name]
+            | split row " "
+            | where {|t| $t =~ '^[0-9]+$' }
+        )
+        let bytes = (
+            if ($toks | is-empty) {
+                0
+            } else {
+                $toks | first | into int
+            }
+        )
+        mut note = (
+            if ($mounts | is-not-empty) { $"mounted ($mounts | str join ',')" } else { "" }
+        )
+        if $bytes > 0 and $bytes < 21474836480 {
+            $note = (
+                if ($note | is-empty) { "smaller than 20 GiB" } else { $"($note) · smaller than 20 GiB" }
+            )
+        }
+        $out = ($out ++ [
+            {dev: ($d.name? | default "?"), size: ($d.size? | default "?"), model: ($d.model? | default ""), note: $note}
+        ])
+    }
+    $out
+}
+
 def disk-problems [disk: string] {
     let d = $disk | str trim | str replace --regex "^/dev/" ""
     if ($d | is-empty) {
@@ -1485,15 +1537,8 @@ def disk-problems [disk: string] {
             let mounts = ($rows | skip 1 | each {|l|
                 $l | split row " " | get 3? | default ""
             } | where {|m| not ($m | is-empty) })
-            # the actual install medium is what /run/archiso/bootmnt sits on;
-            # airootfs itself is a loop device (copytoram) or a partition
-            let isosrc = (if (q [findmnt -n -o SOURCE /run/archiso/bootmnt] | is-empty) {
-                q [findmnt -n -o SOURCE /run/archiso]
-            } else {
-                q [findmnt -n -o SOURCE /run/archiso/bootmnt]
-            })
             # /dev/sdb1 -> /dev/sdb ; /dev/loop0 -> /dev/loop (RAM, wiping the stick is fine)
-            let isodisk = $isosrc | str replace --regex "\\d+$" ""
+            let isodisk = (iso-medium)
             let on_medium = (not ($isodisk | is-empty)) and ($isodisk == $full)
             mut why = []
             if $on_medium {
@@ -2257,12 +2302,12 @@ def settings-from-state [state: record] {
 
 def status-cell [r: record] {
     if $r.running {
-        "» run"
+        "»"
     } else {
         match $r.state {
-            done => "✓ done"
-            partial => "◐ part"
-            _ => "✗ todo"
+            done => "✓"
+            partial => "◐"
+            _ => "✗"
         }
     }
 }
@@ -2288,7 +2333,10 @@ def check-all [s: record] {
             running: (is-running $t.id)
             last: (read-file (done-file $t.id))
         }
-        $row | insert status (status-cell $row)
+        # single compact flag column: status glyph + prio digit (the plugin
+        # splits the table width evenly across columns, so fewer columns =
+        # more room for the task name)
+        $row | insert flag $"((status-cell $row))($t.prio? | default '')"
     }
 }
 
@@ -2329,28 +2377,32 @@ def plan-lines [t: record, s: record] {
 }
 
 def task-info [row: record] {
-    let t = (find-task $row.id)
+    let t = find-task ($row.id? | default "")
     mut out = [
-        $"($row.task)"
-        $"kind: ($row.kind)   state: ($row.state)   prio: ($row.prio? | default '?')   ($row.detail)"
+        $"($row.task? | default ($row.id? | default '?'))"
+        $"kind: ($row.kind? | default '?')   state: ($row.state? | default '?')   prio: ($row.prio? | default '?')   ($row.detail? | default '')"
         ""
-        $"apply does: ($row.does)"
+        $"apply does: ($row.does? | default '')"
     ]
-    if not ($row.hint | is-empty) {
-        let hand = $row.hint | lines | each {|l| $"  ($l)" }
+    if not (($row.hint? | default "") | is-empty) {
+        let hand = $row.hint? | default "" | lines | each {|l| $"  ($l)" }
         $out = ($out ++ ["" "by hand:"] ++ $hand)
     }
-    if $row.kind == "apply" and $row.state != "done" and not ($t | is-empty) {
+    if ($row.kind? | default "") == "apply" and (($row.state? | default "") != "done") and not ($t | is-empty) {
         $out = ($out ++ ["" "plan:"] ++ (plan-lines $t (default-settings)))
     }
-    if not ($row.last | is-empty) {
-        $out = ($out ++ ["" $"last run: exit ($row.last)"])
+    if not (($row.last? | default "") | is-empty) {
+        $out = ($out ++ ["" $"last run: exit ($row.last? | default '')"])
     }
     $out | str join "\n"
 }
 
 def log-lines [id: string] {
-    file-lines (log-file $id)
+    if ($id | is-empty) {
+        ""
+    } else {
+        file-lines (log-file $id)
+    }
 }
 
 def exec-plan [t: record, s: record] {
@@ -2500,11 +2552,9 @@ def build [rows: list<any>, s: record] {
     | tui split --vertical --sizes [3 1fr] [
         (tui split --sizes $cols $boxes)
         (tui split --sizes [66 1fr] [
-            (tui table --id tasks --title "tasks — prio: 1 gate 2 core 3 boot 4 extra 5 last" --multi --columns [
-                status
-                prio
+            (tui table --id tasks --title "flag: ✓ done ◐ part ✗ todo » run · digit = prio 1 gate 2 core 3 boot 4 extra 5 last" --multi --columns [
+                flag
                 task
-                detail
             ])
             (tui split --vertical --sizes [1fr 12] [
                 (tui preview --id info --title "task" --from tasks {|row| task-info $row })
@@ -2642,6 +2692,22 @@ def fstab-rows [] {
 
 # pre-launch pick of which mounts land in /mnt/etc/fstab; the selection is
 # saved to /run/alx/fstab-keep.nuon and iso.fstab filters genfstab output by it
+# pre-TUI disk picker (ISO): the riskiest setting asked up front, not
+# buried in an empty textbox; picking prefills the DISK field, skipping
+# keeps it editable there. Default dialog-enter submits the highlighted row.
+def disk-tui [] {
+    disk-choices
+    | tui split --sizes [1fr] [
+        (
+            tui table --id disks --title "disk to WIPE — arrows move, enter picks" --columns [dev size model note]
+        )
+    ]
+    | tui label --status "enter: pick the highlighted disk · s: skip and type it in the TUI"
+    | tui bind s {|_| {action: quit} }
+    | tui bind q {|_| {action: quit} }
+    | tui run --dialog --size [100 14]
+}
+
 def mounts-tui [] {
     fstab-rows
     | tui split --sizes [1fr] [
@@ -2725,6 +2791,25 @@ def launch-seq [ids: list<string>, s: record] {
 
 def tui-main [] {
     mut s = (default-settings)
+    # ISO stage: ask for the target disk up front with a picker — an empty
+    # "disk to WIPE" textbox was too easy to miss
+    if (in-iso) and ($s.disk | is-empty) {
+        let pick = (disk-tui)
+        let sel = $pick.selected? | default []
+        let dev = (
+            if ($sel | is-empty) {
+                ""
+            } else {
+                $sel
+                | first
+                | get dev?
+                | default ""
+            }
+        )
+        if not ($dev | is-empty) {
+            $s = ($s | update disk $dev)
+        }
+    }
     mut rows = (rows-for $s)
     loop {
         let r = (build $rows $s | tui run --refresh 1sec {|state|

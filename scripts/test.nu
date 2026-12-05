@@ -43,6 +43,10 @@ mkdir $fx $bin
 # fake lsblk: canned output keyed by the requested device basename ($4 = the dev)
 "#!/bin/sh
 # canned lsblk for the alx test-suite
+if [ \"$1\" = \"--json\" ]; then
+  echo '{\"blockdevices\":[{\"name\":\"/dev/okdisk\",\"size\":\"100G\",\"type\":\"disk\",\"model\":\"Nice Disk\",\"mountpoint\":null,\"children\":[{\"name\":\"/dev/okdisk1\",\"size\":\"100G\",\"type\":\"part\",\"mountpoint\":null}]},{\"name\":\"/dev/isodisk\",\"size\":\"15G\",\"type\":\"disk\",\"model\":\"ISO Stick\",\"mountpoint\":null,\"children\":[{\"name\":\"/dev/isodisk1\",\"size\":\"15G\",\"type\":\"part\",\"mountpoint\":\"/run/archiso/bootmnt\"}]},{\"name\":\"/dev/mntdisk\",\"size\":\"100G\",\"type\":\"disk\",\"model\":\"Busy Disk\",\"mountpoint\":null,\"children\":[{\"name\":\"/dev/mntdisk1\",\"size\":\"100G\",\"type\":\"part\",\"mountpoint\":\"/mnt\"}]},{\"name\":\"/dev/tinydisk\",\"size\":\"1G\",\"type\":\"disk\",\"model\":\"Tiny\",\"mountpoint\":null},{\"name\":\"/dev/loop0\",\"size\":\"1.5G\",\"type\":\"loop\",\"model\":null,\"mountpoint\":null},{\"name\":\"/dev/sr0\",\"size\":\"1.3G\",\"type\":\"rom\",\"model\":null,\"mountpoint\":null}]}'
+  exit 0
+fi
 dev=$(basename -- \"$4\")
 case \"$dev\" in
   okdisk|isodisk) echo 'okdisk 107374182400 disk';;
@@ -513,6 +517,16 @@ with-env {PATH: $newpath} {
     expect "disk-problems iso medium" ("that is the ISO medium itself" in (disk-problems "isodisk")) true
     expect "disk-problems mounted" (disk-problems "mntdisk" | any {|w| $w =~ "mounted partitions" }) true
     expect "disk-problems too small" ("smaller than 20 GiB" in (disk-problems "tinydisk")) true
+}
+
+with-env {PATH: $newpath} {
+    let ch = (disk-choices)
+    expect "disk-choices hides iso medium" ("/dev/isodisk" in ($ch | get dev)) false
+    expect "disk-choices disks only" (($ch | get dev | any {|d| $d =~ "loop|sr0" })) false
+    expect "disk-choices lists okdisk" ("/dev/okdisk" in ($ch | get dev)) true
+    expect "disk-choices model kept" (($ch | where {|r| $r.dev == "/dev/okdisk" } | get 0.model) == "Nice Disk") true
+    expect "disk-choices flags mounted" (($ch | where {|r| $r.dev == "/dev/mntdisk" } | get 0.note) =~ "mounted") true
+    expect "disk-choices flags small" (($ch | where {|r| $r.dev == "/dev/tinydisk" } | get 0.note) =~ "smaller than 20 GiB") true
 }
 
 # --- exec-plan dry run --------------------------------------------------------------

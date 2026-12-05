@@ -54,14 +54,19 @@ binds. Only the kept lines are written to `/mnt/etc/fstab`; headless
 `--run-seq` (and `q`) use the same default keep, so unexpected genfstab
 lines never leak through.
 
-⁴ the tasks table shows a `prio` column (legend in the table title):
-`1` gate (preflights, wifi — must be healthy first), `2` core (ISO build
-steps, base config, storage, mirrors before pacstrap), `3` boot
-(bootloader), `4` extra (snapshots, mdrv; mirrors when booted), `5` last
-(passwd/sshd/finish; sshd optional). Rows stay in execution order — prio
-classifies, it does not re-sort. `mirrors.reflector` now runs between
-`iso.cache` and `iso.pacstrap` so the kernel+firmware download goes through
-a freshly ranked mirrorlist.
+⁴ on the ISO the target disk is asked up front with a picker dialog before
+the TUI opens (lsblk candidates with size/model; the ISO medium is hidden;
+mounted or <20 GiB disks are flagged in the note column; `s`/`q` skips and
+leaves the DISK textbox editable). `ALX_DISK` still bypasses the prompt.
+The tasks table shows one compact `flag` column — status glyph
+(✓ done ◐ part ✗ todo » run) plus a prio digit: `1` gate (preflights, wifi),
+`2` core (ISO build steps, base config, storage, mirrors before pacstrap),
+`3` boot (bootloader), `4` extra (snapshots, mdrv; mirrors when booted),
+`5` last (passwd/sshd/finish; sshd optional). Rows stay in execution
+order — the flag classifies, it does not re-sort. `mirrors.reflector` runs
+between `iso.cache` and `iso.pacstrap` so the kernel+firmware download goes
+through a freshly ranked mirrorlist; task details live in the preview pane
+(highlight a row), not in the table.
 
 The ISO layout is fixed by design: GPT, ESP 1 GiB at `/boot`, btrfs root with
 `@ @home @db @log @snapshots @swap @g @m @o @c @x @z`, `Asia/Jakarta`, `en_US.UTF-8` +
