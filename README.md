@@ -1,33 +1,49 @@
-# alx — Arch Linux post-install checklist (mdrv)
+# alx — Arch Linux installer + post-install checklist (mdrv)
 
-One command after `pacstrap` + first boot. A Nushell TUI lists everything a fresh
-Arch install of mine still needs, shows what is already done, and runs what is not —
-with the exact plan shown before anything touches the system.
+One command, two phases. On the Arch ISO it installs the whole system onto a disk you
+pick (partition → btrfs subvolumes → mount → pacstrap → Limine); after the first reboot
+it finishes the fresh install (hostname, locale, user, snapshots, dotfiles…). A Nushell
+TUI lists every task, shows what is already done, and runs what is not — with the exact
+plan shown before anything touches the system.
 
 ```sh
 curl -fsSL https://mdrv.github.io/alx/alx.sh | sh
 ```
 
 No `git`, no clone: the script downloads `alx.nu`, installs nushell if it is missing
-(`pacman -Sy --needed nushell`) and runs the checklist as root. Run it again any time —
-every task is checked first, so finished work is simply reported as `✓ done`.
+and runs the checklist as root. On the ISO it first enlarges the cowspace so nushell
+fits. Run it again any time — every task is checked first, so finished work is simply
+reported as `✓ done`; after a reboot back into the ISO your answers are restored from
+`/mnt/etc/alx/iso.nuon` and the remaining tasks resume where they stopped.
 
-## What it checks
+## Two phases, one entry point
 
-| group     | tasks                                                                                        |
-| --------- | -------------------------------------------------------------------------------------------- |
-| base      | pacman-key, hostname + `/etc/hosts`, timezone, locale, vconsole, user + groups, passwords¹   |
-|           | sudoers (`%wheel`), NetworkManager, wifi¹, base packages, firmware¹                          |
-| storage   | swapfile (NOCOW on `@swap`), `/etc/fstab` filled¹, fstab mount options¹, `/db` NOCOW,        |
-|           | subvolume `@z` at `/z`, data roots `/g /m /n /o /c /x /z` owned by the user                  |
-| boot      | Limine EFI binary, NVRAM entry, `limine.conf` (ucode first, `rootflags=subvol=@`), initramfs |
-| snapshots | `/usr/local/bin/snapshot.nu`, cronie + root crontab (7 daily, 2 weekly)                      |
-| mirrors   | Indonesian mirrors via reflector                                                             |
-| mdrv      | `[mdrv]` pacman repository (mdrv.github.io/alarm), paru, u27 dotfiles + `~/.u.nuon`          |
+alx detects where it runs: inside the archiso (overlay root / `/run/archiso`) it shows
+the `iso.*` tasks; on an installed system it shows the post-install ones.
 
-¹ checked only — the preview tells you what to do by hand (passwords, wifi, firmware
-subpackage choice, `fstab`). Boot, mirror and paru tasks are x86_64 only; on aarch64
-they are left out of the list.
+| group     | phase | tasks                                                                                                         |
+| --------- | ----- | ------------------------------------------------------------------------------------------------------------- |
+| preflight | ISO   | clock (HTTP-Date skew), network, UEFI 64-bit, RAM — hard gates, the TUI refuses to start past them            |
+| iso       | ISO   | disk pick¹, partition (sgdisk: ESP 1 GiB + rest), fs (labels `ESP`/`ALX`), 12 subvolumes, mounts with         |
+|           |       | final options, swapfile (`btrfs mkswapfile`), firmware vendor scan → editable list, pacstrap, fstab           |
+|           |       | (`genfstab -U`), root/user password, optional sshd, unmount + reboot hint                                     |
+| base      | boot  | pacman-key, hostname, timezone, locale, vconsole, user + groups, sudoers (`%wheel`), NetworkManager,          |
+|           |       | base packages, firmware¹, passwords¹, wifi¹                                                                   |
+| storage   | boot  | swapfile, `/etc/fstab`¹, fstab mount options¹, `/db` NOCOW, subvolume `@z`, data roots `/g /m /n /o /c /x /z` |
+| boot      | boot  | Limine EFI binary (+ pacman hook re-copying it), NVRAM entry at BootOrder[0], single-entry `limine.conf`      |
+| snapshots | boot  | `/usr/local/bin/snapshot.nu`, cronie + root crontab (7 daily, 2 weekly)                                       |
+| mirrors   | boot  | Indonesian mirrors via reflector                                                                              |
+| mdrv      | boot  | `[mdrv]` pacman repository (mdrv.github.io/alarm), paru, u27 dotfiles + `~/.u.nuon`                           |
+
+¹ `iso.disk` never accepts a free-typed device: it refuses the ISO medium itself,
+disks with mounted partitions, disks under 20 GiB — and asks you to re-type the device
+name before wiping. Passwords are typed hidden, stashed in tmpfs (`/run/alx`, mode
+0600), fed to `chpasswd` through stdin inside the chroot and deleted right after.
+
+The ISO layout is fixed by design: GPT, ESP 1 GiB at `/boot`, btrfs root with
+`@ @home @db @log @snapshots @swap @g @m @o @c @x @z`, `Asia/Jakarta`, `en_US.UTF-8` +
+`ja_JP.UTF-8`, keymap `us`, groups `wheel,realtime,uucp,systemd-journal`. Per-device
+tweaks belong in `~/.u.nuon` and the u27 dotfiles afterwards.
 
 ## Keys
 
@@ -41,21 +57,22 @@ they are left out of the list.
 | `tab`         | move between the settings fields and the list           |
 | `q`           | quit                                                    |
 
-The three fields on top — hostname, swap size (GiB), user name — drive every plan that
-depends on them. Edit one, press `enter` in it, and the list is rechecked with the new
-value. `ALX_HOSTNAME`, `ALX_SWAP` and `ALX_USER` preset them.
+The fields on top — disk (ISO only), hostname, swap size (GiB), user name — drive every
+plan that depends on them. Edit one, press `enter` in it, and the list is rechecked
+with the new value. `ALX_HOSTNAME`, `ALX_SWAP`, `ALX_USER` and `ALX_DISK` preset them.
 
-Tasks run detached (`setsid`), one after another, with output streamed into the
-`output` pane; the list refreshes on its own and a failed task keeps its log in
-`/tmp/alx/<task>.log`. Nothing is ever applied without the confirm step.
+Picked tasks run sequentially in one detached process (`--run-seq`): first failure
+stops the queue, every task keeps its log in `/tmp/alx/<task>.log`. Nothing is ever
+applied without the confirm step.
 
 ## Without the TUI
 
 ```sh
-sudo nu alx.nu                   # the TUI
-sudo nu alx.nu --check           # the table, printed, and exit
-sudo nu alx.nu --plan base.user  # what a task would do, as commands
-sudo nu alx.nu --run base.user   # do it (used by the TUI itself)
+sudo nu alx.nu                       # the TUI
+sudo nu alx.nu --check               # the table, printed, and exit
+sudo nu alx.nu --plan iso.pacstrap   # what a task would do, as commands
+sudo nu alx.nu --run base.user       # do it (used by the queue itself)
+sudo nu alx.nu --run-seq iso.fs,iso.subvol,iso.mount  # ordered, stop on failure
 ```
 
 ## Developing
@@ -63,13 +80,20 @@ sudo nu alx.nu --run base.user   # do it (used by the TUI itself)
 ```sh
 git clone git@github.com:mdrv/alx && cd alx
 just check          # nu-check every script (pre-commit)
-just dprint-check   # formatting (pre-commit; nufmt for .nu, tidy for toml/md)
+just test           # engine tests: fixtures, fake lsblk/findmnt, ALX_DRY recording
+just fix            # formatting (nufmt for .nu, tidy for toml/md)
+just dprint-check   # formatting check (pre-commit)
 just secrets        # gitleaks (pre-push)
 just publish        # push, then wait until Pages serves the new alx.nu
 ```
 
 Everything lives in `alx.nu`: each task is a record with a `check` closure (returns a
 state + a detail line), a `plan` closure (the steps) and a `hint` for the manual ones.
-`ALX_ROOT=/some/dir nu alx.nu --check` points every path at a fixture instead of `/`.
+Steps are `{sh}`, `{ch}` (arch-chroot /mnt on the ISO), `{as: …, sh|ch}` (run as the
+user), `{write, content}` and `{append, content, unless}`. `ALX_ROOT=/some/dir` points
+every path at a fixture instead of `/`; `ALX_DRY=1 ALX_DRY_LOG=…` records command steps
+instead of running them — that is what `scripts/test.nu` builds on.
+
+Before trusting a new ISO stage on real hardware, run it once in QEMU + OVMF.
 
 License: see [LICENSE](LICENSE).
