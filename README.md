@@ -48,9 +48,11 @@ name before wiping. Passwords are typed hidden, stashed in tmpfs (`/run/alx`, mo
 external SSD into `/mnt` so pacstrap reads/writes your persistent cache; `alx.sh`
 offers the same bind for the live env before installing nushell (default yes).
 ³ the fstab step no longer trusts `genfstab` blindly: before the queue runs, a
-TUI table lists the planned mounts (13 core checked, SSD binds unchecked) and
-only the kept lines are written to `/mnt/etc/fstab`; headless `--run-seq` uses
-the same default keep, so unexpected genfstab lines never leak through.
+TUI dialog lists the planned mounts — toggle with space, accept with enter;
+enter on an empty selection keeps the 13 core mounts and drops the SSD
+binds. Only the kept lines are written to `/mnt/etc/fstab`; headless
+`--run-seq` (and `q`) use the same default keep, so unexpected genfstab
+lines never leak through.
 
 The ISO layout is fixed by design: GPT, ESP 1 GiB at `/boot`, btrfs root with
 `@ @home @db @log @snapshots @swap @g @m @o @c @x @z`, `Asia/Jakarta`, `en_US.UTF-8` +
