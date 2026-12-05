@@ -1155,7 +1155,7 @@ def tasks-boot [] {
             check: {|_|
                 let f = (tgt boot limine.conf)
                 let img = tgt boot initramfs-linux.img | path exists
-                if (has-line $f "rootflags=subvol=@") and (has-line $f "boot\\(\\):/initramfs-linux\\.img") and (not (has-line $f "fallback")) and $img {
+                if (has-line $f "rootflags=subvol=@") and (has-line $f "root=UUID=[0-9a-f]{8}-") and (has-line $f "boot\\(\\):/initramfs-linux\\.img") and (not (has-line $f "fallback")) and $img {
                     st "done" "one entry, rootflags=@, image present"
                 } else {
                     st "todo" "missing or incomplete"
@@ -1163,14 +1163,9 @@ def tasks-boot [] {
             }
             plan: {|_|
                 let rootdev = (if (in-iso) { "/mnt" } else { "/" })
-                let uuid = (q [
-                    blkid
-                    -s
-                    UUID
-                    -o
-                    value
-                    (q [findmnt -no SOURCE $rootdev])
-                ])
+                # findmnt prints btrfs sources as /dev/vda2[/@] — blkid cannot
+                # parse that; the UUID column handles it (same trick as subvol-z)
+                let uuid = (q [findmnt -no UUID $rootdev])
                 let entry = [
                     "timeout: 1"
                     "default_entry: 1"
@@ -1185,7 +1180,9 @@ def tasks-boot [] {
                     "# 'microcode' hook (default HOOKS since v38) — do NOT add a separate"
                     "# module_path for amd-ucode/intel-ucode. https://wiki.archlinux.org/title/Microcode"
                 ]
-                [
+                if ($uuid | is-empty) {
+                    [{sh: "echo 'alx: cannot resolve the root UUID (findmnt -no UUID) — refusing to write a broken limine.conf'; exit 1"}]
+                } else [
                     {
                         write: (tgt boot limine.conf)
                         content: (($entry | str join "\n") + "\n")
