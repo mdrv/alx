@@ -519,6 +519,18 @@ with-env {PATH: $newpath} {
     expect "disk-problems too small" ("smaller than 20 GiB" in (disk-problems "tinydisk")) true
 }
 
+(expect
+    "pick-dev from record"
+    (pick-dev {action: "submit", selected: {dev: "/dev/vda"}})
+    "/dev/vda"
+)
+(expect
+    "pick-dev from list"
+    (pick-dev {action: "submit", selected: [{dev: "/dev/sda"}]})
+    "/dev/sda"
+)
+expect "pick-dev skipped" (pick-dev {action: "quit"}) ""
+
 with-env {PATH: $newpath} {
     let ch = (disk-choices)
     expect "disk-choices hides iso medium" ("/dev/isodisk" in ($ch | get dev)) false

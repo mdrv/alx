@@ -2695,6 +2695,19 @@ def fstab-rows [] {
 # pre-TUI disk picker (ISO): the riskiest setting asked up front, not
 # buried in an empty textbox; picking prefills the DISK field, skipping
 # keeps it editable there. Default dialog-enter submits the highlighted row.
+# the picker's selected: a single (non-multi) table submits the row RECORD,
+# a multi table submits a list of rows — handle both, return the dev or ""
+def pick-dev [pick: record] {
+    let sel = $pick.selected? | default ""
+    if ($sel | is-empty) {
+        ""
+    } else if ($sel | describe | str starts-with "record") {
+        $sel.dev? | default ""
+    } else {
+        $sel | first | get dev? | default ""
+    }
+}
+
 def disk-tui [] {
     disk-choices
     | tui split --sizes [1fr] [
@@ -2794,18 +2807,7 @@ def tui-main [] {
     # ISO stage: ask for the target disk up front with a picker — an empty
     # "disk to WIPE" textbox was too easy to miss
     if (in-iso) and ($s.disk | is-empty) {
-        let pick = (disk-tui)
-        let sel = $pick.selected? | default []
-        let dev = (
-            if ($sel | is-empty) {
-                ""
-            } else {
-                $sel
-                | first
-                | get dev?
-                | default ""
-            }
-        )
+        let dev = (pick-dev (disk-tui))
         if not ($dev | is-empty) {
             $s = ($s | update disk $dev)
         }
