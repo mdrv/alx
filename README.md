@@ -16,6 +16,10 @@ fits. Run it again any time — every task is checked first, so finished work is
 reported as `✓ done`; after a reboot back into the ISO your answers are restored from
 `/mnt/etc/alx/iso.nuon` and the remaining tasks resume where they stopped.
 
+The TUI needs a real terminal on stdin: when you start it with `curl … | sh`
+from inside an interactive shell, `alx.sh` re-attaches stdin to `/dev/tty`
+(key presses used to leak to the outer shell otherwise).
+
 ## Two phases, one entry point
 
 alx detects where it runs: inside the archiso (overlay root / `/run/archiso`) it shows
@@ -95,5 +99,12 @@ every path at a fixture instead of `/`; `ALX_DRY=1 ALX_DRY_LOG=…` records comm
 instead of running them — that is what `scripts/test.nu` builds on.
 
 Before trusting a new ISO stage on real hardware, run it once in QEMU + OVMF.
+This gate has been passed: a 30G qcow2 installed end-to-end by the ISO queue
+(39/39 tasks, `ALX_QUEUE_EXIT=0`) boots to `alxvm login:` via OVMF → Limine →
+kernel (single entry, ucode rides inside the initramfs). Bugs this gate caught,
+all fixed: weekly cron schedule with 4 fields, paru build vanishing into the
+per-invocation tmpfs `arch-chroot` mounts on `/tmp`, and an empty `root=UUID=`
+in limine.conf (blkid cannot parse the bracketed btrfs source
+`/dev/vda2[/@]` — use `findmnt -no UUID`).
 
 License: see [LICENSE](LICENSE).

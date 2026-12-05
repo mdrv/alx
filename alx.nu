@@ -1181,7 +1181,11 @@ def tasks-boot [] {
                     "# module_path for amd-ucode/intel-ucode. https://wiki.archlinux.org/title/Microcode"
                 ]
                 if ($uuid | is-empty) {
-                    [{sh: "echo 'alx: cannot resolve the root UUID (findmnt -no UUID) — refusing to write a broken limine.conf'; exit 1"}]
+                    [
+                        {
+                            sh: "echo 'alx: cannot resolve the root UUID (findmnt -no UUID) — refusing to write a broken limine.conf'; exit 1"
+                        }
+                    ]
                 } else [
                     {
                         write: (tgt boot limine.conf)
