@@ -48,6 +48,6 @@ def main [--remote: string = "gh"] {
             msg: $"Pages did not serve ($FILE) from ($sha) within 10 min — check https://github.com/mdrv/alx/actions"
         }
     }
-    print $"live: ($BASE)/($FILE)  (sha256 ($want | str substring 0..11))"
+    print $"live: ($BASE)/($FILE) — sha256 ($want | str substring 0..11)"
     print $"one-liner: curl -fsSL ($BASE)/alx.sh | sh"
 }
