@@ -1322,10 +1322,18 @@ def tasks-mirrors [] {
                 let n = (file-lines (sp etc pacman.d mirrorlist) | where {|l|
                     $l =~ "^Server = "
                 } | length)
-                if (has-pkg $ctx.pkgs reflector) and $n > 0 {
+                # in the ISO stage the plan installs reflector into the LIVE
+                # env (pacstrap uses the host mirrorlist), so probe pacman -Qq
+                # directly; the target's package list is still empty then
+                let refl_ok = (if (in-iso) {
+                    not (q [pacman -Qq reflector] | is-empty)
+                } else {
+                    has-pkg $ctx.pkgs reflector
+                })
+                if $refl_ok and $n > 0 {
                     st "done" $"($n) servers"
                 } else {
-                    st "todo" $"reflector=(has-pkg $ctx.pkgs reflector) servers=($n)"
+                    st "todo" $"reflector=($refl_ok) servers=($n)"
                 }
             }
             plan: {|_|
@@ -2107,6 +2115,54 @@ def tasks-iso [] {
 
 # ---------- the registry ----------
 
+# priority class shown in the TUI (column prio) — execution order is the
+# registry order; this is the "how important is this row" answer:
+#   1 gate   (must be healthy before anything downloads or wipes)
+#   2 core   (builds the system: ISO stage, base config, storage, mirrors
+#            before pacstrap)
+#   3 boot   (bootloader — without it nothing boots)
+#   4 extra  (post-install niceties: snapshots, mdrv, mirrors when booted)
+#   5 last   (passwords/sshd/finish — end of the queue; sshd is optional)
+def prio-of [id: string, iso: bool] {
+    if ($id =~ '^preflight\.') or ($id == 'base.wifi') {
+        '1'
+    } else if $id =~ '^(base\.passwd|iso\.(passwd|sshd|finish))$' {
+        '5'
+    } else if $id =~ '^boot\.' {
+        '3'
+    } else if $id == 'mirrors.reflector' {
+        # feeds pacstrap's downloads when installing; a tweak afterwards
+        if $iso { '2' } else { '4' }
+    } else if $id =~ '^(snapshots?|mdrv)\.' {
+        '4'
+    } else {
+        '2'
+    }
+}
+
+# the ISO execution order as a pure function so tests can pin it:
+# preflights -> iso.* build steps -> reflector (fresh mirrorlist BEFORE
+# pacstrap downloads ~300 MB of kernel+firmware) -> pacstrap -> fstab ->
+# post-install chroot tasks -> passwd/sshd/finish
+def iso-queue [iso: table, rest: table] {
+    let late_ids = ['iso.passwd', 'iso.sshd', 'iso.finish']
+    let late = $iso | where {|t| $t.id in $late_ids }
+    let early = $iso | where {|t| $t.id not-in $late_ids }
+    let refl = $rest | where {|t| $t.id == 'mirrors.reflector' }
+    let body = $rest | where {|t| $t.id != 'mirrors.reflector' }
+    let hit = $early | enumerate | where {|r| $r.item.id == 'iso.pacstrap' }
+    if ($hit | is-empty) {
+        # no pacstrap in the given set — keep everything in order
+        ($early ++ $refl ++ $body ++ $late)
+    } else {
+        let i = $hit | get 0.index
+        let pac = $hit | get 0.item
+        (
+            ($early | first $i) ++ $refl ++ [$pac] ++ ($early | skip ($i + 1)) ++ $body ++ $late
+        )
+    }
+}
+
 def tasks [] {
     mut all = (
         (tasks-base) ++ (tasks-storage) ++ (tasks-boot) ++ (tasks-snapshots) ++ (tasks-mirrors) ++ (tasks-mdrv)
@@ -2115,19 +2171,15 @@ def tasks [] {
         # dedicated ISO tasks run FIRST (they build the target), the
         # post-install tasks chroot into it after pacstrap, and the
         # passwd/sshd/finish trio runs at the very end
-        let iso = (tasks-iso)
-        let early = (
-            $iso
-            | where {|t| $t.id not-in ["iso.passwd", "iso.sshd", "iso.finish"] }
-        )
-        let late = $iso | where {|t| $t.id in ["iso.passwd", "iso.sshd", "iso.finish"] }
-        $all = ($early ++ $all ++ $late)
+        $all = (iso-queue (tasks-iso) $all)
         $all = (
             $all
             | where {|t| not ($t.id in ["base.pkgs", "base.passwd", "storage.fstab"]) }
         )
     }
-    $all | where {|t| $t.arch == "any" or $t.arch == (arch) }
+    $all
+    | where {|t| $t.arch == "any" or $t.arch == (arch) }
+    | each {|t| $t | insert prio (prio-of $t.id (in-iso)) }
 }
 
 # ---------- settings ----------
@@ -2228,6 +2280,7 @@ def check-all [s: record] {
             group: $t.group
             task: $t.task
             kind: $t.kind
+            prio: (prio-of $t.id (in-iso))
             does: $t.does
             hint: $t.hint
             state: $r.status
@@ -2279,7 +2332,7 @@ def task-info [row: record] {
     let t = (find-task $row.id)
     mut out = [
         $"($row.task)"
-        $"kind: ($row.kind)   state: ($row.state)   ($row.detail)"
+        $"kind: ($row.kind)   state: ($row.state)   prio: ($row.prio? | default '?')   ($row.detail)"
         ""
         $"apply does: ($row.does)"
     ]
@@ -2447,7 +2500,12 @@ def build [rows: list<any>, s: record] {
     | tui split --vertical --sizes [3 1fr] [
         (tui split --sizes $cols $boxes)
         (tui split --sizes [66 1fr] [
-            (tui table --id tasks --title "tasks" --multi --columns [status task detail])
+            (tui table --id tasks --title "tasks — prio: 1 gate 2 core 3 boot 4 extra 5 last" --multi --columns [
+                status
+                prio
+                task
+                detail
+            ])
             (tui split --vertical --sizes [1fr 12] [
                 (tui preview --id info --title "task" --from tasks {|row| task-info $row })
                 (tui log --id outlog --title "output" --max-lines 500 --from tasks {|row| log-lines $row.id })

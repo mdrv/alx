@@ -8,17 +8,29 @@
 # --- expect helper -----------------------------------------------------------
 # failures are counted in the env so defs can bump the counter
 
+# env mutations inside a def do NOT persist in nu — an env counter here
+# would make the summary print ALL PASS unconditionally. Count failures
+# in a temp file instead.
+def fail-path [] {
+    [$nu.temp-dir "alx-test-fails"] | path join
+}
+
 def expect [name: string, got, want] {
     if $got == $want {
         print $"✓ ($name)"
     } else {
         print $"✗ ($name): got ($got | to nuon), want ($want | to nuon)"
-        $env.ALX_TEST_FAILS = (($env.ALX_TEST_FAILS? | default 0) + 1)
+        "x" | save --append (fail-path)
     }
 }
 
 def fail-count [] {
-    $env.ALX_TEST_FAILS? | default 0
+    let f = fail-path
+    if ($f | path exists) {
+        open $f | lines | length
+    } else {
+        0
+    }
 }
 
 # --- fixture scaffold ---------------------------------------------------------
@@ -388,6 +400,44 @@ expect "iso.pacstrap single step" ($strap =~ "^pacstrap -K /mnt ") true
     (($strap =~ " limine ") and ($strap =~ " efibootmgr"))
     true
 )
+
+# --- iso-queue ordering + prio ---------------------------------------------
+# reflector must sit between iso.cache and iso.pacstrap: it refreshes the
+# LIVE mirrorlist, and pacstrap (which uses the host config) downloads
+# ~300 MB of kernel+firmware with it; the passwd/sshd/finish trio stays last
+let qfx = (
+    ["preflight.net" "iso.disk" "iso.cache" "iso.pacstrap" "iso.fstab" "iso.finish"]
+    | each {|i| {id: $i} }
+)
+
+let rfx = [
+    {id: "mirrors.reflector"}
+    {id: "base.user"}
+    {id: "mdrv.u27"}
+]
+
+let qids = (iso-queue $qfx $rfx)
+expect "iso queue order" ($qids | get id) [
+    "preflight.net"
+    "iso.disk"
+    "iso.cache"
+    "mirrors.reflector"
+    "iso.pacstrap"
+    "iso.fstab"
+    "base.user"
+    "mdrv.u27"
+    "iso.finish"
+]
+expect "prio gate" (prio-of "preflight.net" true) "1"
+expect "prio wifi gate" (prio-of "base.wifi" false) "1"
+expect "prio passwd last" (prio-of "base.passwd" false) "5"
+expect "prio sshd last" (prio-of "iso.sshd" true) "5"
+expect "prio boot" (prio-of "boot.limine" false) "3"
+expect "prio reflector iso" (prio-of "mirrors.reflector" true) "2"
+expect "prio reflector booted" (prio-of "mirrors.reflector" false) "4"
+expect "prio core storage" (prio-of "storage.swapfile" false) "2"
+expect "prio snapshots extra" (prio-of "snapshot.cron" false) "4"
+expect "prio mdrv extra" (prio-of "mdrv.u27" false) "4"
 let strap_pkgs = $strap | split row " "
 expect "iso.pacstrap wireless-regdb" ("wireless-regdb" in $strap_pkgs) true
 expect "iso.pacstrap ucode" ((ucode) in $strap_pkgs) true
@@ -555,6 +605,7 @@ with-env {
 # --- summary -------------------------------------------------------------------------
 
 let fails = (fail-count)
+rm -f (fail-path)
 if $fails == 0 {
     print "ALL PASS"
     exit 0
