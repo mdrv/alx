@@ -42,12 +42,15 @@ setup_pacman_cache() {
 		return 0
 		;;
 	esac
-	mount "$ssd" /run/alx-ssd
-	mkdir -p /n /var/cache/pacman/pkg /var/lib/pacman/sync
-	mount --bind /run/alx-ssd/n /n
-	mount --bind /n/pacman/x86_64/pkg /var/cache/pacman/pkg
-	mount --bind /n/pacman/x86_64/sync /var/lib/pacman/sync
-	echo "alx: pacman cache bound from $ssd (downloads land on the SSD)."
+	mount "$ssd" /run/alx-ssd &&
+	mkdir -p /n /var/cache/pacman/pkg /var/lib/pacman/sync &&
+	mount --bind /run/alx-ssd/n /n &&
+	mount --bind /n/pacman/x86_64/pkg /var/cache/pacman/pkg &&
+	mount --bind /n/pacman/x86_64/sync /var/lib/pacman/sync &&
+	echo "alx: pacman cache bound from $ssd (downloads land on the SSD)." || {
+		umount /run/alx-ssd 2>/dev/null
+		echo "alx: cache bind failed — continuing online (network install)."
+	}
 }
 
 # Inside the archiso the writable overlay (cowspace) is small by default;
@@ -62,9 +65,11 @@ if ! command -v nu >/dev/null 2>&1; then
 	echo "alx: installing nushell (pacman -Syu: a bare -Sy is a partial upgrade —"
 	echo "     on a pinned live env whose repo moved on, nushell's deps cannot resolve)…"
 	if [ "$(id -u)" -eq 0 ]; then
-		pacman -Syu --needed --noconfirm nushell
+		pacman -Syu --needed --noconfirm nushell ||
+			pacman -Sy --needed --noconfirm nushell
 	else
-		sudo pacman -Syu --needed --noconfirm nushell
+		sudo pacman -Syu --needed --noconfirm nushell ||
+			sudo pacman -Sy --needed --noconfirm nushell
 	fi || {
 		echo "alx: pacman could not install nushell." >&2
 		echo "     on a brand-new system run:  pacman-key --init && pacman-key --populate archlinux" >&2
