@@ -243,6 +243,80 @@ expect "iso.mount mkdir includes n" (
     $mount_cmds | any {|c| $c == "mkdir -p /mnt/{boot,g,m,o,c,x,z,db,home,var/log,.snapshots,swap,n}" }
 ) true
 
+# --- iso.cache + ordering ---------------------------------------------------
+# genfstab (iso.fstab) must run BEFORE the SSD binds (iso.cache), otherwise
+# genfstab bakes the binds into the target fstab; cache sits before pacstrap.
+let iso_ids = tasks-iso | get id
+
+let fstab_i = (
+    $iso_ids
+    | enumerate
+    | where {|r| $r.item == "iso.fstab" }
+    | get 0.index
+)
+
+let cache_i = (
+    $iso_ids
+    | enumerate
+    | where {|r| $r.item == "iso.cache" }
+    | get 0.index
+)
+
+let fw_i = (
+    $iso_ids
+    | enumerate
+    | where {|r| $r.item == "iso.firmware" }
+    | get 0.index
+)
+
+let strap_i = (
+    $iso_ids
+    | enumerate
+    | where {|r| $r.item == "iso.pacstrap" }
+    | get 0.index
+)
+(expect
+    "iso order fstab last before pacstrap"
+    (($cache_i < $fstab_i) and ($fstab_i < $strap_i))
+    true
+)
+let cache_sh = do (tasks-iso | where id == "iso.cache" | get 0.plan) null | get 0.sh
+expect "iso.cache idempotent skip" ($cache_sh =~ "^if src=") true
+(expect
+    "iso.cache binds /n"
+    ("mount --bind /run/alx-ssd/n /mnt/n" in $cache_sh)
+    true
+)
+(expect
+    "iso.cache binds pkg"
+    (
+        "mount --bind /mnt/n/pacman/x86_64/pkg /mnt/var/cache/pacman/pkg" in $cache_sh
+    )
+    true
+)
+(expect
+    "iso.cache binds sync"
+    (
+        "mount --bind /mnt/n/pacman/x86_64/sync /mnt/var/lib/pacman/sync" in $cache_sh
+    )
+    true
+)
+expect "iso.cache skips mounted parts" ($cache_sh =~ "MOUNTPOINT") true
+
+let fstab_plan = do (tasks-iso | where id == "iso.fstab" | get 0.plan) null
+expect "iso.fstab 3 steps" ($fstab_plan | length) 3
+(expect
+    "iso.fstab candidate file"
+    (($fstab_plan | get 0.sh) =~ "genfstab -U /mnt > /run/alx/fstab.all")
+    true
+)
+expect "iso.fstab keep filter" (
+    (($fstab_plan | get 1.sh) =~ "fstab-keep.nuon") and (($fstab_plan | get 1.sh) =~ "awk -v keep")
+) true
+expect "iso.fstab default keep" (
+    ($fstab_plan | get 1.sh) =~ "keep='/\\|/home\\|/db[^']*'"
+) true
+
 let strap = do (tasks-iso | where id == "iso.pacstrap" | get 0.plan) $ctx | get 0.sh
 expect "iso.pacstrap single step" ($strap =~ "^pacstrap -K /mnt ") true
 (expect
@@ -279,11 +353,11 @@ let fstab_plan = do (tasks-iso | where id == "iso.fstab" | get 0.plan) $ctx
 (expect
     "iso.fstab overwrites"
     ($fstab_plan | get 0.sh)
-    "genfstab -U /mnt > /mnt/etc/fstab"
+    "mkdir -p /run/alx; genfstab -U /mnt > /run/alx/fstab.all"
 )
 (expect
     "iso.fstab append has unless"
-    ($fstab_plan | get 1.unless)
+    ($fstab_plan | get 2.unless)
     "^/swap/swapfile\\s"
 )
 
@@ -306,7 +380,7 @@ expect "registry ids unique" (($ids | length) == ($ids | uniq | length)) true
 expect "registry every task has check+plan" (
     tasks | all {|t| (($t.check | describe) =~ "^closure") and (($t.plan | describe) =~ "^closure") }
 ) true
-expect "iso tasks registered" (tasks-iso | length) 15
+expect "iso tasks registered" (tasks-iso | length) 16
 expect "iso group uniform" (tasks-iso | all {|t| $t.group == "iso" }) true
 expect "booted count" (tasks | length) 27
 

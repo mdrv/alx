@@ -1921,6 +1921,83 @@ def tasks-iso [] {
             }
         }
         {
+            id: "iso.cache"
+            group: "iso"
+            task: "SSD pacman cache"
+            kind: "apply"
+            arch: "any"
+            does: "bind n/pacman/{pkg,sync} from the external SSD into /mnt (and /n) so pacstrap reads/writes the cache"
+            hint: "Scans partitions for a n/pacman/x86_64/pkg directory; none found = plain network install."
+            check: {|_|
+                let src = (q [findmnt -rn -o SOURCE /mnt/var/cache/pacman/pkg])
+                if not ($src | is-empty) {
+                    st "done" $"bound from ($src)"
+                } else {
+                    st "todo" "not bound — pacstrap downloads from the network"
+                }
+            }
+            plan: {|_|
+                [
+                    {
+                        sh: ([
+                            "if src=\$(findmnt -rn -o SOURCE /mnt/var/cache/pacman/pkg); then echo \"alx: cache already bound from \$src\"; exit 0; fi"
+                            "ssd=''"
+                            "mkdir -p /run/alx-ssd"
+                            "for p in \$(lsblk -rno NAME,TYPE,FSTYPE,MOUNTPOINT | awk '\$2==\"part\" && \$3!=\"\" && \$4==\"\" {print \"/dev/\"\$1}'); do"
+                            "    mount -o ro \"\$p\" /run/alx-ssd 2>/dev/null || continue"
+                            "    if [ -d /run/alx-ssd/n/pacman/x86_64/pkg ]; then ssd=\"\$p\"; umount /run/alx-ssd; break; fi"
+                            "    umount /run/alx-ssd"
+                            "done"
+                            "if [ -z \"\$ssd\" ]; then echo 'alx: no SSD carrying n/pacman/x86_64 found — staying online'; exit 0; fi"
+                            "mount \"\$ssd\" /run/alx-ssd"
+                            "mkdir -p /mnt/n /mnt/var/cache/pacman/pkg /mnt/var/lib/pacman/sync"
+                            "mount --bind /run/alx-ssd/n /mnt/n"
+                            "mount --bind /mnt/n/pacman/x86_64/pkg /mnt/var/cache/pacman/pkg"
+                            "mount --bind /mnt/n/pacman/x86_64/sync /mnt/var/lib/pacman/sync"
+                            "echo \"alx: pacman cache bound from \$ssd -> /mnt/var/{cache/pacman/pkg,lib/pacman/sync} (+ /n)\""
+                        ] | str join "\n")
+                    }
+                ]
+            }
+        }
+        {
+            id: "iso.fstab"
+            group: "iso"
+            task: "genfstab (overwrite)"
+            kind: "apply"
+            arch: "x86_64"
+            does: "genfstab -U /mnt > /mnt/etc/fstab; + swapfile line"
+            hint: "Overwrites on purpose — >> would duplicate lines on every re-run."
+            check: {|_|
+                let why = (fstab-gaps)
+                if ($why | is-empty) {
+                    st "done" "12 subvols + ESP + swapfile"
+                } else {
+                    st "partial" $"missing: ($why | str join ', ')"
+                }
+            }
+            plan: {|_|
+                [
+                    {
+                        sh: "mkdir -p /run/alx; genfstab -U /mnt > /run/alx/fstab.all"
+                    }
+                    {
+                        sh: ([
+                            "k=/run/alx/fstab-keep.nuon"
+                            "if [ -f \"$k\" ]; then keep=$(grep -o '\"[^\"]*\"' \"$k\" | tr -d '\"' | paste -sd '|'); else keep='/|/home|/db|/var/log|/.snapshots|/swap/swapfile|/boot|/g|/m|/o|/c|/x|/z'; fi"
+                            "awk -v keep=\"$keep\" 'BEGIN{n=split(keep,K,\"|\")} /^#/ {print; next} {for(i=1;i<=n;i++) if ($2==K[i] || $1==K[i]) {print; next}}' /run/alx/fstab.all > /mnt/etc/fstab"
+                            "echo \"alx: fstab written ($(grep -c -v '^#' /mnt/etc/fstab) mounts kept)\""
+                        ] | str join "\n")
+                    }
+                    {
+                        append: "/mnt/etc/fstab"
+                        content: "/swap/swapfile none swap defaults 0 0\n"
+                        unless: "^/swap/swapfile\\s"
+                    }
+                ]
+            }
+        }
+        {
             id: "iso.pacstrap"
             group: "iso"
             task: "pacstrap the base system"
@@ -1944,33 +2021,6 @@ def tasks-iso [] {
                 let all = $want ++ $fw ++ [limine efibootmgr] | uniq
                 [
                     {sh: $"pacstrap -K /mnt ($all | str join ' ')"}
-                ]
-            }
-        }
-        {
-            id: "iso.fstab"
-            group: "iso"
-            task: "genfstab (overwrite)"
-            kind: "apply"
-            arch: "x86_64"
-            does: "genfstab -U /mnt > /mnt/etc/fstab; + swapfile line"
-            hint: "Overwrites on purpose — >> would duplicate lines on every re-run."
-            check: {|_|
-                let why = (fstab-gaps)
-                if ($why | is-empty) {
-                    st "done" "12 subvols + ESP + swapfile"
-                } else {
-                    st "partial" $"missing: ($why | str join ', ')"
-                }
-            }
-            plan: {|_|
-                [
-                    {sh: "genfstab -U /mnt > /mnt/etc/fstab"}
-                    {
-                        append: "/mnt/etc/fstab"
-                        content: "/swap/swapfile none swap defaults 0 0\n"
-                        unless: "^/swap/swapfile\\s"
-                    }
                 ]
             }
         }
@@ -2425,6 +2475,125 @@ def rows-for [s: record] {
     check-all $s
 }
 
+# the mount layout iso.mount + iso.cache will produce, and whether each line
+# belongs in the target fstab by default (binds are runtime-only)
+def fstab-rows [] {
+    [
+        {
+            target: "/"
+            src: "UUID root · subvol=@"
+            fs: "btrfs"
+            keep: true
+        }
+        {
+            target: "/home"
+            src: "UUID root · subvol=@home"
+            fs: "btrfs"
+            keep: true
+        }
+        {
+            target: "/db"
+            src: "UUID root · subvol=@db (nocow)"
+            fs: "btrfs"
+            keep: true
+        }
+        {
+            target: "/var/log"
+            src: "UUID root · subvol=@log"
+            fs: "btrfs"
+            keep: true
+        }
+        {
+            target: "/.snapshots"
+            src: "UUID root · subvol=@snapshots"
+            fs: "btrfs"
+            keep: true
+        }
+        {
+            target: "/swap/swapfile"
+            src: "subvol=@swap/swapfile"
+            fs: "swap"
+            keep: true
+        }
+        {
+            target: "/boot"
+            src: "UUID ESP (vfat)"
+            fs: "vfat"
+            keep: true
+        }
+        {
+            target: "/g"
+            src: "UUID root · subvol=@g"
+            fs: "btrfs"
+            keep: true
+        }
+        {
+            target: "/m"
+            src: "UUID root · subvol=@m"
+            fs: "btrfs"
+            keep: true
+        }
+        {
+            target: "/o"
+            src: "UUID root · subvol=@o"
+            fs: "btrfs"
+            keep: true
+        }
+        {
+            target: "/c"
+            src: "UUID root · subvol=@c"
+            fs: "btrfs"
+            keep: true
+        }
+        {
+            target: "/x"
+            src: "UUID root · subvol=@x"
+            fs: "btrfs"
+            keep: true
+        }
+        {
+            target: "/z"
+            src: "UUID root · subvol=@z"
+            fs: "btrfs"
+            keep: true
+        }
+        {
+            target: "/n"
+            src: "SSD bind (iso.cache, runtime)"
+            fs: "ext4"
+            keep: false
+        }
+        {
+            target: "/var/cache/pacman/pkg"
+            src: "SSD bind (iso.cache, runtime)"
+            fs: "ext4"
+            keep: false
+        }
+        {
+            target: "/var/lib/pacman/sync"
+            src: "SSD bind (iso.cache, runtime)"
+            fs: "ext4"
+            keep: false
+        }
+    ]
+}
+
+# pre-launch pick of which mounts land in /mnt/etc/fstab; the selection is
+# saved to /run/alx/fstab-keep.nuon and iso.fstab filters genfstab output by it
+def mounts-tui [] {
+    fstab-rows
+    | tui split --sizes [1fr 1] [
+        (
+            tui table --id mounts --multi --columns [target src fs] --title "mounts kept in fstab — space toggles, enter accepts"
+        )
+        (
+            tui label --status "enter on empty = defaults (13 core mounts, no SSD binds) · q: defaults, continue"
+        )
+    ]
+    | tui bind q {|_| {action: quit} }
+    | tui run --dialog --size [100 24]
+}
+
 def confirm-tui [picked: list<any>, s: record] {
     let items = $picked | each {|r| {id: $r.id, label: $r.task} }
     let wiping = $picked | any {|r| $r.id == "iso.disk" }
@@ -2563,6 +2732,27 @@ def tui-main [] {
                     } | to nuon | save -f (tgt etc alx iso.nuon)
                 } catch {|_|
                     # /mnt not mounted yet (early queue) — nothing to persist
+                }
+            }
+            if (in-iso) and ("iso.fstab" in $ids) {
+                rm -f /run/alx/fstab-keep.nuon
+                let m = (mounts-tui)
+                if $m.action? == "submit" {
+                    let sel = (
+                        $m.selected?
+                        | default []
+                        | where {|x| not ($x.target? | is-empty) }
+                        | get target
+                    )
+                    if not ($sel | is-empty) {
+                        mkdir /run/alx
+                        $sel | to nuon | save -f /run/alx/fstab-keep.nuon
+                        print $"fstab keep: ($sel | str join ' ')"
+                    } else {
+                        print "fstab: nothing selected — default keep (13 core mounts, no SSD binds)"
+                    }
+                } else {
+                    print "fstab: defaults (13 core mounts, no SSD binds)"
                 }
             }
             collect-passwords $ids $s.user

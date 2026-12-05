@@ -14,19 +14,57 @@ cache="${XDG_CACHE_HOME:-$HOME/.cache}/alx"
 mkdir -p "$cache"
 curl -fsSL "$BASE/alx.nu" -o "$cache/alx.nu"
 
+# Offer the external-SSD pacman cache (mdrv keeps pkg+sync under
+# n/pacman/x86_64 on a removable SSD). Without it pacman downloads everything
+# over the network. ISO phase only — the boot phase manages its own fstab.
+setup_pacman_cache() {
+	if findmnt -rn -o SOURCE /var/cache/pacman/pkg >/dev/null 2>&1; then
+		echo "alx: pacman cache already bound from SSD."
+		return 0
+	fi
+	ssd=""
+	mkdir -p /run/alx-ssd
+	for p in $(lsblk -rno NAME,TYPE,FSTYPE,MOUNTPOINT | awk '$2=="part" && $3!="" && $4=="" {print "/dev/"$1}'); do
+		mount -o ro "$p" /run/alx-ssd 2>/dev/null || continue
+		if [ -d /run/alx-ssd/n/pacman/x86_64/pkg ]; then
+			ssd="$p"; umount /run/alx-ssd; break
+		fi
+		umount /run/alx-ssd
+	done
+	if [ -z "$ssd" ]; then
+		echo "alx: no SSD carrying n/pacman/x86_64 — pacman will download from the network."
+		return 0
+	fi
+	printf 'alx: pacman cache found on %s — bind it now? [Y/n] ' "$ssd"
+	read -r ans < /dev/tty 2>/dev/null || ans=Y
+	case "$ans" in n*|N*)
+		echo "alx: skipped — network install."
+		return 0
+		;;
+	esac
+	mount "$ssd" /run/alx-ssd
+	mkdir -p /n /var/cache/pacman/pkg /var/lib/pacman/sync
+	mount --bind /run/alx-ssd/n /n
+	mount --bind /n/pacman/x86_64/pkg /var/cache/pacman/pkg
+	mount --bind /n/pacman/x86_64/sync /var/lib/pacman/sync
+	echo "alx: pacman cache bound from $ssd (downloads land on the SSD)."
+}
+
 # Inside the archiso the writable overlay (cowspace) is small by default;
 # installing nushell into the live env needs more room.
 if [ -d /run/archiso ]; then
 	mount -o remount,size=4G /run/archiso/cowspace 2>/dev/null ||
 		echo "alx: could not grow the cowspace — installing packages into the live env may fail."
+	setup_pacman_cache || true
 fi
 
 if ! command -v nu >/dev/null 2>&1; then
-	echo "alx: installing nushell…"
+	echo "alx: installing nushell (pacman -Syu: a bare -Sy is a partial upgrade —"
+	echo "     on a pinned live env whose repo moved on, nushell's deps cannot resolve)…"
 	if [ "$(id -u)" -eq 0 ]; then
-		pacman -Sy --needed --noconfirm nushell
+		pacman -Syu --needed --noconfirm nushell
 	else
-		sudo pacman -Sy --needed --noconfirm nushell
+		sudo pacman -Syu --needed --noconfirm nushell
 	fi || {
 		echo "alx: pacman could not install nushell." >&2
 		echo "     on a brand-new system run:  pacman-key --init && pacman-key --populate archlinux" >&2
