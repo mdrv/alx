@@ -1402,10 +1402,10 @@ def tasks-mdrv [] {
                     {ch: "pacman -S --needed --noconfirm base-devel git"}
                     {
                         as: $u
-                        ch: "rm -rf /tmp/paru-bin && git clone --depth=1 https://aur.archlinux.org/paru-bin.git /tmp/paru-bin && cd /tmp/paru-bin && makepkg -f --noconfirm"
+                        ch: "rm -rf /var/tmp/paru-bin && git clone --depth=1 https://aur.archlinux.org/paru-bin.git /var/tmp/paru-bin && cd /var/tmp/paru-bin && makepkg -f --noconfirm"
                     }
                     {
-                        ch: "pacman -U --noconfirm /tmp/paru-bin/paru-bin-*.pkg.tar.zst"
+                        ch: "pacman -U --noconfirm /var/tmp/paru-bin/paru-bin-*.pkg.tar.zst"
                     }
                 ]
             }
