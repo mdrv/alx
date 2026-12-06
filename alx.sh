@@ -63,19 +63,28 @@ fi
 
 if ! command -v nu >/dev/null 2>&1; then
 	NU_BIN=""
-	# Preferred on x86_64: the static musl build. ~90 MB once, no repo
-	# sync, no keyring, and no -Syu pulling kernel+firmware (300+ MB) just
-	# to satisfy a dependency dance on a pinned live env.
+	# Preferred on x86_64: the static musl build. ~90 MB ONCE — a previous
+	# run's extraction stays in the cache and is reused, verified with
+	# --version so an interrupted download never poisons the next run.
 	if [ "$(uname -m)" = x86_64 ]; then
-		NU_URL="${ALX_NU_URL:-https://github.com/nushell/nushell/releases/download/0.117.0/nu-0.117.0-x86_64-unknown-linux-musl.tar.gz}"
-		echo "alx: fetching the static nushell (musl) — no pacman needed…"
-		if curl -fSL --retry 3 -o "$cache/nu.tar.gz" "$NU_URL" &&
-			tar -xzf "$cache/nu.tar.gz" -C "$cache"; then
-			NU_BIN=$(echo "$cache"/nu-*/nu)
-			chmod +x "$NU_BIN"
-			rm -f "$cache/nu.tar.gz"
-		else
-			echo "alx: static nushell download failed — falling back to pacman."
+		for cand in "$cache"/nu-*/nu; do
+			if [ -x "$cand" ] && "$cand" --version >/dev/null 2>&1; then
+				NU_BIN="$cand"
+				echo "alx: reusing the cached static nushell ($NU_BIN)."
+				break
+			fi
+		done
+		if [ -z "$NU_BIN" ]; then
+			NU_URL="${ALX_NU_URL:-https://github.com/nushell/nushell/releases/download/0.117.0/nu-0.117.0-x86_64-unknown-linux-musl.tar.gz}"
+			echo "alx: fetching the static nushell (musl) — no pacman needed…"
+			if curl -fSL --retry 3 -o "$cache/nu.tar.gz" "$NU_URL" &&
+				tar -xzf "$cache/nu.tar.gz" -C "$cache"; then
+				NU_BIN=$(echo "$cache"/nu-*/nu | head -n1)
+				chmod +x "$NU_BIN"
+				rm -f "$cache/nu.tar.gz"
+			else
+				echo "alx: static nushell download failed — falling back to pacman."
+			fi
 		fi
 	fi
 	if [ -z "$NU_BIN" ]; then

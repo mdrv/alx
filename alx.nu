@@ -203,6 +203,22 @@ def rows-cache [] {
     "/tmp/alx/rows.nuon"
 }
 
+# the make-ctx result, shared with preview closures — a scroll step
+# re-renders the preview, and rebuilding the ctx there spawns a full
+# pacman -Qq per cursor move (the CPU spike). Best-effort cache: stale
+# or missing just falls back to building a fresh ctx.
+def ctx-cache [] {
+    "/tmp/alx/ctx.nuon"
+}
+
+def ctx-cached [] {
+    try {
+        open (ctx-cache)
+    } catch {
+        make-ctx (default-settings)
+    }
+}
+
 def rows-cache-write [rows: list<any>] {
     try {
         mkdir (log-dir)
@@ -2669,6 +2685,11 @@ def form-fields [row: record, s: record] {
 
 def check-all [s: record] {
     let ctx = (make-ctx $s)
+    try {
+        mkdir (log-dir)
+        $ctx | to nuon | save -f (ctx-cache)
+        glob (log-dir | path join "plan-*.nuon") | each {|f| rm $f }
+    } catch { null }
     let rows = (tasks | each {|t|
         let r = (try {
             do $t.check $ctx
@@ -2736,8 +2757,8 @@ def describe-step [step: record] {
     }
 }
 
-def plan-lines [t: record, s: record] {
-    let steps = (do $t.plan (make-ctx $s))
+def plan-lines-ctx [t: record, ctx: record] {
+    let steps = (do $t.plan $ctx)
     if ($steps | is-empty) {
         ["  (nothing to do — already as intended)"]
     } else {
@@ -2746,9 +2767,12 @@ def plan-lines [t: record, s: record] {
 }
 
 def task-info [row: record] {
-    let t = find-task ($row.id? | default "")
+
+    # hot path: the TUI preview re-renders this on every cursor move.
+    # The warm path below reads two small files and builds strings —
+    # no registry rebuild (find-task→tasks ≈ 46 ms), no pacman probes.
     mut out = [
-        $"($t.task? | default ($row.task? | default ($row.id? | default '?'))) ($row.prio? | default '')"
+        $"($row.task? | default ($row.id? | default '?'))"
         $"kind: ($row.kind? | default '?')   state: ($row.state? | default '?')   prio: ($row.prio? | default '?')   ($row.detail? | default '')"
         ""
         $"apply does: ($row.does? | default '')"
@@ -2757,8 +2781,24 @@ def task-info [row: record] {
         let hand = $row.hint? | default "" | lines | each {|l| $"  ($l)" }
         $out = ($out ++ ["" "by hand:"] ++ $hand)
     }
-    if ($row.kind? | default "") == "apply" and (($row.state? | default "") != "done") and not ($t | is-empty) {
-        $out = ($out ++ ["" "plan:"] ++ (plan-lines $t (default-settings)))
+    if ($row.kind? | default "") == "apply" and (($row.state? | default "") != "done") {
+        # plan text is cached per task; the next check-all pass clears
+        # these files, so changed settings / a finished task re-plan
+        let pf = log-dir | path join $"plan-($row.id).nuon"
+        let lines = (try {
+            open $pf
+        } catch {
+            # cold path — pays the registry rebuild once per task per pass
+            let t = find-task ($row.id? | default "")
+            if ($t | is-empty) {
+                []
+            } else {
+                let ls = (plan-lines-ctx $t (ctx-cached))
+                try { $ls | to nuon | save -f $pf } catch { null }
+                $ls
+            }
+        })
+        $out = ($out ++ ["" "plan:"] ++ $lines)
     }
     if not (($row.last? | default "") | is-empty) {
         $out = ($out ++ ["" $"last run: exit ($row.last? | default '')"])
