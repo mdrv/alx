@@ -238,6 +238,13 @@ def is-running [id: string] {
     (log-file $id | path exists) and not (done-file $id | path exists)
 }
 
+# a killed queue leaves its per-task logs behind (no .done), which makes
+# the file-based is-running report "running" forever — and the old
+# refresh hook then re-ran a full check-all every second, indefinitely
+def queue-alive [] {
+    not (q [pgrep -f "alx.nu --run-seq"] | is-empty)
+}
+
 def any-running [] {
     glob $"(log-dir)/*.log" | any {|f|
         is-running ($f | path parse | get stem)
@@ -3025,6 +3032,43 @@ def rows-for [s: record] {
     check-all $s
 }
 
+# refresh-hook body while a queue runs: sync the cheap runtime markers
+# (» run, done-file) from the cache and re-check ONLY the row that just
+# finished — a full check-all here costs ~740 ms of probes per tick,
+# which is what made the TUI burn 20-30% CPU while tasks ran
+def rows-lite [] {
+    let rows = (try { open (rows-cache) } catch { return [] })
+    let qalive = (queue-alive)
+    let rows2 = (if $qalive {
+        let ctx = (ctx-cached)
+        $rows | each {|row|
+            if $row.running and not (is-running $row.id) {
+                # finished since the last tick — one real check, once
+                let t = (find-task $row.id)
+                let r = (try {
+                    do $t.check $ctx
+                } catch {|e|
+                    st "partial" $"check failed: ($e.msg | str substring 0..60)"
+                })
+                let row2 = ($row
+                    | update running false
+                    | update state $r.status
+                    | update detail $r.detail
+                    | update last (read-file (done-file $row.id)))
+                $row2 | update task $"((status-cell $row2))($row.prio) ($t.task)"
+            } else {
+                $row | update running (is-running $row.id)
+            }
+        }
+    } else {
+        # no queue process alive — "» run" markers are stale leftovers
+        # from a killed session; sweep the flags, re-check nothing
+        $rows | each {|row| $row | update running false }
+    })
+    rows-cache-write $rows2
+    $rows2
+}
+
 # the mount layout iso.mount + iso.cache will produce, and whether each line
 # belongs in the target fstab by default (binds are runtime-only)
 def fstab-rows [] {
@@ -3454,9 +3498,14 @@ def tui-main [] {
     mut rows = (rows-for $s)
     rows-cache-write $rows
     loop {
-        let r = (build $rows $s | tui run --refresh 1sec {|state|
-            if (any-running) {
-                rows-for (settings-from-state $state)
+        let r = (build $rows $s | tui run --refresh 1sec {|_state|
+            # cheap gate: the cache read is ~2 ms; rows-lite (one pgrep +
+            # a sweep or one re-check) only runs while a queue is alive
+            let cached = (try { open (rows-cache) } catch { [] })
+            if ($cached | any {|row| $row.running? | default false }) {
+                rows-lite
+            } else if (any-running) and (queue-alive) {
+                rows-lite
             } else {
                 null
             }
