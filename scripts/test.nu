@@ -698,3 +698,19 @@ if $fails == 0 {
     print $"FAILURES: ($fails)"
     exit 1
 }
+
+# --- per-task tool guard -------------------------------------------------
+# every task id is covered by the map (uncovered = unguarded)
+expect "tool map covers all tasks" (
+    (tasks | get id | where {|i| not ($i in (task-tools | columns)) } | is-empty)
+) true
+# this dev box has every live-host tool the registry needs
+(expect
+    "tools-missing empty on a full system"
+    (tools-missing "base.pacman-key")
+    []
+)
+# a stripped PATH hides curl — the guard must name it
+expect "tools-missing names curl without PATH" (
+    with-env {PATH: []} { tools-missing "preflight.net" }
+) [curl]

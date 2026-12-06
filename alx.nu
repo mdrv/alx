@@ -2546,6 +2546,17 @@ def missing-deps [id: string, rows: list<any>] {
 
 # the details-dialog body: what/why, prerequisite live states, the plan
 def task-card [row: record, s: record, rows: list<any>] {
+    try {
+        task-card-inner $row $s $rows
+    } catch {|e|
+        [
+            $"($row.id? | default '?') — card failed"
+            $"($e.msg | str substring 0..80)"
+        ] | str join "\n"
+    }
+}
+
+def task-card-inner [row: record, s: record, rows: list<any>] {
     mut out = [
         $"($row.task? | default ($row.id? | default '?')) — ($row.does? | default '')"
         $"state: ($row.state? | default '?')   prio: ($row.prio? | default '?')   ($row.detail? | default '')"
@@ -2571,8 +2582,17 @@ def task-card [row: record, s: record, rows: list<any>] {
         $out = ($out ++ [""] ++ ["by hand:"] ++ $hand)
     }
     let t = find-task ($row.id? | default "")
+    let miss = tools-missing ($row.id? | default "")
     if ($row.kind? | default "") == "apply" and (($row.state? | default "") != "done") and (not ($t | is-empty)) {
-        $out = ($out ++ [""] ++ ["will run:"] ++ (plan-lines $t $s))
+        if not ($miss | is-empty) {
+            $out = (
+                $out ++ [""] ++ [
+                    $"will run: not planned — missing tools: ($miss | str join ', ')"
+                ]
+            )
+        } else {
+            $out = ($out ++ [""] ++ ["will run:"] ++ (plan-lines $t $s))
+        }
     }
     if not (($row.last? | default "") | is-empty) {
         $out = ($out ++ [""] ++ [$"last run: exit ($row.last)"])
@@ -2690,6 +2710,73 @@ def form-fields [row: record, s: record] {
     }
 }
 
+# per-task LIVE-HOST tool requirements. The guard runs BEFORE a task's
+# own check/plan: a task whose tools are missing is marked
+# "missing tools: ..." without executing anything, instead of failing
+# mid-external (which used to take the preview pane down with it).
+# Only live-system binaries are listed — chroot-side tools come with
+# the target after iso.pacstrap.
+def task-tools [] {
+    {
+        "base.pacman-key": [pacman]
+        "base.hostname": []
+        "base.timezone": []
+        "base.locale": []
+        "base.vconsole": []
+        "base.user": []
+        "base.passwd": [passwd, getent]
+        "base.sudoers": []
+        "base.networkmanager": []
+        "base.wifi": [nmcli]
+        "base.firmware": [lspci, lsusb]
+        "base.pkgs": [pacman]
+        "storage.swapfile": [stat, lsattr, swapon, btrfs]
+        "storage.fstab": []
+        "storage.mountopts": [findmnt]
+        "storage.nocow-db": [lsattr, chattr]
+        "storage.subvol-z": [findmnt, blkid, btrfs, mount]
+        "storage.data-roots": [findmnt]
+        "boot.limine": [pacman]
+        "boot.nvram": [efibootmgr, findmnt, lsblk]
+        "boot.limine-conf": [findmnt, blkid]
+        "snapshot.script": []
+        "snapshot.cron": [crontab, systemctl]
+        "mirrors.reflector": [pacman, reflector]
+        "mdrv.repo": [pacman]
+        "mdrv.paru": [pacman]
+        "mdrv.u27": [pacman, curl]
+        "preflight.clock": [timedatectl]
+        "preflight.net": [curl]
+        "preflight.uefi": []
+        "preflight.ram": []
+        "preflight.tools": []
+        "iso.disk": [lsblk, sgdisk, partprobe]
+        "iso.fs": [mkfs.fat, mkfs.btrfs, lsblk]
+        "iso.subvol": [mount, btrfs, umount]
+        "iso.mount": [mount, umount, findmnt, chattr]
+        "iso.swap": [btrfs, chmod, swapon]
+        "iso.firmware": [lspci, lsusb]
+        "iso.cache": [findmnt, mount, lsblk]
+        "iso.pacstrap": [pacstrap]
+        "iso.fstab": [genfstab]
+        "iso.passwd": []
+        "iso.sshd": [ip]
+        "iso.finish": [umount, swapoff]
+    }
+}
+
+def tools-missing [id: string] {
+    let map = (task-tools)
+    let want = (
+        if $id in ($map | columns) {
+            $map | get $id
+        } else {
+            []
+        }
+    )
+    $want | where {|b| (which $b | is-empty) }
+}
+
 def check-all [s: record] {
     let ctx = (make-ctx $s)
     try {
@@ -2698,10 +2785,15 @@ def check-all [s: record] {
         glob (log-dir | path join "plan-*.nuon") | each {|f| rm $f }
     } catch { null }
     let rows = (tasks | each {|t|
-        let r = (try {
-            do $t.check $ctx
-        } catch {|e|
-            st "partial" $"check failed: ($e.msg | str substring 0..60)"
+        let miss = (tools-missing $t.id)
+        let r = (if not ($miss | is-empty) {
+            st "todo" $"missing tools: ($miss | str join ', ')"
+        } else {
+            try {
+                do $t.check $ctx
+            } catch {|e|
+                st "partial" $"check failed: ($e.msg | str substring 0..60)"
+            }
         })
         let row = {
             id: $t.id
@@ -2773,7 +2865,21 @@ def plan-lines-ctx [t: record, ctx: record] {
     }
 }
 
+# last line of defense for the preview pane: whatever still throws
+# renders as a card line naming the culprit, instead of the plugin's
+# bare "preview error: ..." — failures stay diagnosable on the spot
 def task-info [row: record] {
+    try {
+        task-info-inner $row
+    } catch {|e|
+        [
+            $"($row.id? | default '?') — preview failed"
+            $"($e.msg | str substring 0..80)"
+        ]
+    }
+}
+
+def task-info-inner [row: record] {
 
     # hot path: the TUI preview re-renders this on every cursor move.
     # The warm path below reads two small files and builds strings —
@@ -2789,23 +2895,30 @@ def task-info [row: record] {
         $out = ($out ++ ["" "by hand:"] ++ $hand)
     }
     if ($row.kind? | default "") == "apply" and (($row.state? | default "") != "done") {
-        # plan text is cached per task; the next check-all pass clears
-        # these files, so changed settings / a finished task re-plan
-        let pf = log-dir | path join $"plan-($row.id).nuon"
-        let lines = (try {
-            open $pf
-        } catch {
-            # cold path — pays the registry rebuild once per task per pass
-            let t = find-task ($row.id? | default "")
-            if ($t | is-empty) {
-                []
-            } else {
-                let ls = (plan-lines-ctx $t (ctx-cached))
-                try { $ls | to nuon | save -f $pf } catch { null }
-                $ls
-            }
-        })
-        $out = ($out ++ ["" "plan:"] ++ $lines)
+        let miss = tools-missing ($row.id? | default "")
+        if not ($miss | is-empty) {
+            $out = (
+                $out ++ ["" $"not planned — missing tools: ($miss | str join ', ')"]
+            )
+        } else {
+            # plan text is cached per task; the next check-all pass clears
+            # these files, so changed settings / a finished task re-plan
+            let pf = log-dir | path join $"plan-($row.id).nuon"
+            let lines = (try {
+                open $pf
+            } catch {
+                # cold path — pays the registry rebuild once per task per pass
+                let t = find-task ($row.id? | default "")
+                if ($t | is-empty) {
+                    []
+                } else {
+                    let ls = (plan-lines-ctx $t (ctx-cached))
+                    try { $ls | to nuon | save -f $pf } catch { null }
+                    $ls
+                }
+            })
+            $out = ($out ++ ["" "plan:"] ++ $lines)
+        }
     }
     if not (($row.last? | default "") | is-empty) {
         $out = ($out ++ ["" $"last run: exit ($row.last? | default '')"])
