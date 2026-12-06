@@ -714,3 +714,86 @@ expect "tool map covers all tasks" (
 expect "tools-missing names curl without PATH" (
     with-env {PATH: []} { tools-missing "preflight.net" }
 ) [curl]
+
+# --- CLI surface: kv args, classify, clean-label, completions --------------
+
+# kv-parse: value keeps "=" and spaces (split once on the first "=")
+expect "kv-parse keeps = and spaces in values" (
+    kv-parse ["reflector_args=--latest 20 --sort=rate"]
+) [
+    {key: "reflector_args", val: "--latest 20 --sort=rate"}
+]
+
+# kv-apply through the same set-pref as the TUI forms: hyphen aliases
+# normalize, locales split on spaces, swap lands as an int — in prefs AND
+# in the returned settings
+with-env {ALX_ROOT: $fx} {
+    let s2 = (kv-apply [
+        "sudoers-mode=password"
+        "extra-locales=fr_FR.UTF-8 de_DE.UTF-8"
+        "swap=16"
+    ] (default-settings))
+    let p = open ($fx | path join "etc" "alx" "prefs.nuon")
+    let ok1 = $p.sudoers-mode == "password"
+    let ok2 = $p.extra-locales == ["fr_FR.UTF-8" "de_DE.UTF-8"]
+    let ok3 = $p.swap == 16
+    let ok4 = $s2.swap == 16
+    expect "kv-apply writes TUI-identical prefs (alias + split + int)" [$ok1 $ok2 $ok3 $ok4] [true true true true]
+    # a non-numeric swap falls back to the current setting, no raise
+    expect "kv-apply swap=abc falls back to current" (
+        kv-apply ["swap=abc"] (default-settings) | get swap
+    ) (default-settings | get swap)
+    # unknown keys refuse loudly (catchable by the caller)
+    expect "kv-apply unknown key raises" (
+        try {
+            kv-apply ["bogus=1"] (default-settings)
+            "no-raise"
+        } catch {|e|
+            "raised"
+        }
+    ) "raised"
+}
+
+# classify-rows: blocked names ONLY the not-done deps of the real registry
+let cls_in = [
+    {id: "base.user", state: "done", running: false}
+    {id: "mdrv.repo", state: "todo", running: false}
+    {id: "mdrv.paru", state: "todo", running: false}
+]
+
+let cls_out = (classify-rows $cls_in true)
+expect "classify: blocked names only live deps" (
+    $cls_out | where id == "mdrv.paru" | get 0 | select state blocked
+) {
+    state: "blocked"
+    blocked: ["mdrv.repo"]
+}
+expect "classify: done wins over everything" (
+    $cls_out | where id == "base.user" | get 0 | get state
+) "done"
+expect "classify: dep-free todo stays todo" (
+    $cls_out | where id == "mdrv.repo" | get 0 | get state
+) "todo"
+# running beats todo while the queue lives; a dead queue sweeps the flag
+expect "classify: live queue keeps running" (
+    classify-rows [{id: "t", state: "todo", running: true}] true | get 0 | get state
+) "running"
+expect "classify: dead queue sweeps the running flag" (
+    classify-rows [{id: "t", state: "todo", running: true}] false | get 0 | select state running
+) {state: "todo", running: false}
+
+# clean-label strips every status glyph + prio prefix
+expect "clean-label strips every status glyph" [
+    (clean-label "✓2 pacman-key init")
+    (clean-label "◐1 running now")
+    (clean-label "✗3 failed once")
+    (clean-label "»4 queued up")
+] ["pacman-key init" "running now" "failed once" "queued up"]
+
+# completions mirror the registry: same ids, same order, real descriptions
+expect "completions cover the registry in order" (
+    task-id-comp "" | get value
+) (tasks | get id)
+expect "completions carry non-empty descriptions" (
+    task-id-comp "" | any {|c| $c.description | is-empty }
+) false

@@ -2856,6 +2856,12 @@ def describe-step [step: record] {
     }
 }
 
+# legacy-shaped helper: plan text from settings — thin wrapper over
+# plan-lines-ctx for the card/confirm/CLI call sites
+def plan-lines [t: record, s: record] {
+    plan-lines-ctx $t (make-ctx $s)
+}
+
 def plan-lines-ctx [t: record, ctx: record] {
     let steps = (do $t.plan $ctx)
     if ($steps | is-empty) {
@@ -3397,6 +3403,84 @@ def details-tui [row: record, s: record, rows: list<any>] {
 
 # form values back into settings + prefs; returns the updated settings
 # and the typed iso.disk confirmation (empty when not wiping)
+# the ONE place a form value becomes settings + prefs — the TUI details
+# dialog and the CLI's key=value args both funnel through this, so both
+# surfaces write identical prefs keys by construction. Returns {s, p}.
+def set-pref [
+    field: string
+    val: string
+    s_in: record
+    p_in: record
+] {
+    match $field {
+        "hostname" => {
+            {
+                s: ($s_in | update hostname $val)
+                p: ($p_in | upsert hostname $val)
+            }
+        }
+        "swap" => {
+            let n = (int-or $val $s_in.swap)
+            {
+                s: ($s_in | update swap $n)
+                p: ($p_in | upsert swap $n)
+            }
+        }
+        "user" => {
+            {
+                s: ($s_in | update user $val)
+                p: ($p_in | upsert user $val)
+            }
+        }
+        "timezone" => {
+            {
+                s: $s_in
+                p: ($p_in | upsert timezone $val)
+            }
+        }
+        "locales" => {
+            let ls = $val | split row " " | where {|x| not ($x | is-empty) }
+            {
+                s: $s_in
+                p: ($p_in | upsert extra-locales $ls)
+            }
+        }
+        "keymap" => {
+            {
+                s: $s_in
+                p: ($p_in | upsert keymap $val)
+            }
+        }
+        "sudoers_mode" => {
+            {
+                s: $s_in
+                p: ($p_in | upsert sudoers-mode $val)
+            }
+        }
+        "firmware_pkgs" => {
+            let ls = $val | split row " " | where {|x| not ($x | is-empty) }
+            {
+                s: $s_in
+                p: ($p_in | upsert firmware-pkgs $ls)
+            }
+        }
+        "pkgs" => {
+            let ls = $val | split row " " | where {|x| not ($x | is-empty) }
+            {
+                s: $s_in
+                p: ($p_in | upsert pkgs $ls)
+            }
+        }
+        "reflector_args" => {
+            {
+                s: $s_in
+                p: ($p_in | upsert reflector-args $val)
+            }
+        }
+        _ => { {s: $s_in, p: $p_in} }
+    }
+}
+
 def apply-form [row: record, d: record, s: record] {
     let v = $d.values? | default {}
     mut s2 = $s
@@ -3408,39 +3492,9 @@ def apply-form [row: record, d: record, s: record] {
             | default ""
             | str trim
         )
-        match $f.id {
-            "hostname" => {
-                $s2 = ($s2 | update hostname $val)
-                $p = ($p | upsert hostname $val)
-            }
-            "swap" => {
-                let n = (int-or $val $s2.swap)
-                $s2 = ($s2 | update swap $n)
-                $p = ($p | upsert swap $n)
-            }
-            "user" => {
-                $s2 = ($s2 | update user $val)
-                $p = ($p | upsert user $val)
-            }
-            "timezone" => { $p = ($p | upsert timezone $val) }
-            "locales" => {
-                let ls = $val | split row " " | where {|x| not ($x | is-empty) }
-                $p = ($p | upsert extra-locales $ls)
-            }
-            "keymap" => { $p = ($p | upsert keymap $val) }
-            "sudoers_mode" => { $p = ($p | upsert sudoers-mode $val) }
-            "firmware_pkgs" => {
-                let ls = $val | split row " " | where {|x| not ($x | is-empty) }
-                $p = ($p | upsert firmware-pkgs $ls)
-            }
-            "pkgs" => {
-                let ls = $val | split row " " | where {|x| not ($x | is-empty) }
-                $p = ($p | upsert pkgs $ls)
-            }
-            "reflector_args" => { $p = ($p | upsert reflector-args $val) }
-            "confirm" => { }
-            _ => { }
-        }
+        let sp = (set-pref $f.id $val $s2 $p)
+        $s2 = $sp.s
+        $p = $sp.p
     }
     prefs-save $p
     let typed = (
@@ -3666,8 +3720,281 @@ def tui-main [] {
     }
 }
 
-def main [
-    --check,                 # one-shot status table, no TUI
+# --- CLI: structured, id-addressable surface -----------------------------
+# script mode:   nu alx.nu list | nu alx.nu run <id> key=value ...
+# module mode:   use /g/alx/alx.nu  →  alx list | alx task-run <id> | ...
+# both write the same prefs as the TUI forms (set-pref), so a value set
+# from the CLI shows up prefilled in the TUI dialog and vice versa.
+
+def clean-label [s: string] {
+    $s | str replace --regex "^[✓◐✗»]\\d*\\s*" ""
+}
+
+# five-state classification over one check-all pass; precedence:
+# running > done > blocked > partial > todo. Stale running markers are
+# swept when no queue process is alive (same rule as rows-lite).
+def classify-rows [rows: table, qalive: bool] {
+    $rows | each {|row|
+        let run = ($row.running and $qalive)
+        let blocked = (missing-deps $row.id $rows)
+        let state = if $run {
+            "running"
+        } else if $row.state == "done" {
+            "done"
+        } else if not ($blocked | is-empty) {
+            "blocked"
+        } else if $row.state == "partial" {
+            "partial"
+        } else {
+            "todo"
+        }
+        $row | update state $state | update running $run | insert blocked $blocked
+    }
+}
+
+def list-impl [
+    s: record
+    nuon: bool
+    state_f: string
+    group_f: string
+] {
+    let cls = (classify-rows (check-all $s) (queue-alive))
+    let filtered = (if $state_f != "" {
+        if not ($state_f in [running done blocked partial todo]) {
+            error make {msg: $"unknown state '($state_f)' — running done blocked partial todo"}
+        }
+        $cls | where state == $state_f
+    } else {
+        $cls
+    })
+    let filtered = (if $group_f != "" {
+        $filtered | where group == $group_f
+    } else {
+        $filtered
+    })
+    let out = ($filtered
+        | update task {|r| clean-label $r.task }
+        | select id group task kind prio state blocked detail running last)
+    if $nuon {
+        $out | to nuon
+    } else {
+        $out
+    }
+}
+
+# key=value args: values keep "=" and spaces (split once on the first "=")
+def kv-parse [rest: list<string>] {
+    $rest | each {|i|
+        let parts = $i | split row "="
+        {key: ($parts | first), val: ($parts | skip 1 | str join "=")}
+    }
+}
+
+def kv-apply [rest: list<string>, s_in: record] {
+    let known = [
+        hostname
+        swap
+        user
+        disk
+        timezone
+        locales
+        keymap
+        sudoers_mode
+        firmware_pkgs
+        pkgs
+        reflector_args
+    ]
+    mut s = $s_in
+    mut p = (prefs-load)
+    for kv in (kv-parse $rest) {
+        # accept prefs-style hyphen names too: extra-locales == locales,
+        # sudoers-mode == sudoers_mode, firmware-pkgs == firmware_pkgs
+        let key = (
+            $kv.key
+            | str replace --all "-" "_"
+            | str replace "extra_locales" "locales"
+        )
+        if not ($key in $known) {
+            error make {
+                msg: $"unknown setting '($kv.key)' — known: ($known | str join ' ')"
+            }
+        }
+        if $key == "disk" {
+            $s = ($s | update disk ($kv.val | str replace --regex "^/dev/" ""))
+        } else {
+            let sp = (set-pref $key $kv.val $s $p)
+            $s = $sp.s
+            $p = $sp.p
+        }
+    }
+    prefs-save $p
+    $s
+}
+
+# task-id completions for use-mode TAB (pure registry build — safe unrooted)
+def task-id-comp [context: string] {
+    tasks | each {|t|
+        {value: $t.id, description: $"($t.kind): ($t.does | str substring 0..40)"}
+    }
+}
+
+# iso.disk from the CLI demands the disk name retyped, like the TUI dialog
+def iso-disk-guard [s: record, confirm: string] {
+    let want = $s.disk | str replace --regex "^/dev/" ""
+    if ($confirm | str trim) != $want {
+        print $"iso.disk needs --confirm ($want) — type the disk name to confirm the wipe"
+        exit 33
+    }
+    let dp = (disk-problems $s.disk)
+    if not ($dp | is-empty) {
+        print $"refusing iso.disk: ($dp | str join '; ')"
+        exit 33
+    }
+}
+
+def plan-impl [id: string, s: record] {
+    let t = (find-task $id)
+    if ($t | is-empty) {
+        print $"unknown task '($id)' — ids: ((tasks | get id | str join ', '))"
+        exit 1
+    }
+    print $"($t.id) — ($t.task)"
+    print $"does: ($t.does)"
+    plan-lines $t $s | each {|l| print $l }
+}
+
+def run-impl [id: string, s: record] {
+    let t = (find-task $id)
+    if ($t | is-empty) {
+        print $"unknown task '($id)'"
+        exit 1
+    }
+    if $id == "iso.disk" {
+        let dp = (disk-problems $s.disk)
+        if not ($dp | is-empty) {
+            print $"refusing iso.disk: ($dp | str join '; ')"
+            exit 33
+        }
+    }
+    mkdir (log-dir)
+    print $"== ($t.id): ($t.task)  [$((date now) | format date '%H:%M:%S')]"
+    let code = (exec-plan $t $s)
+    print $"== done, exit ($code)"
+    $code | into string | save -f (done-file $id)
+    exit $code
+}
+
+def seq-impl [ids: list<string>, s: record] {
+    let known = (not ($ids | is-empty)) and (not ($ids | any {|i| (find-task $i) | is-empty }))
+    if not $known {
+        print $"unknown task id in queue '($ids | str join ',')' — ids: ((tasks | get id | str join ', '))"
+        exit 1
+    }
+    if ($ids | any {|i| $i == "iso.disk" }) {
+        let dp = (disk-problems $s.disk)
+        if not ($dp | is-empty) {
+            print $"refusing iso.disk: ($dp | str join '; ')"
+            exit 33
+        }
+    }
+    mkdir (log-dir)
+    mut code = 0
+    for i in $ids {
+        let t = (find-task $i)
+        rm --force (log-file $i) (done-file $i)
+        "" | save -f (log-file $i) # log exists + no .done = "running" for the TUI
+        print $"== ($i): ($t.task)  [$((date now) | format date '%H:%M:%S')]"
+        let c = (exec-plan $t $s)
+        $c | into string | save -f (done-file $i)
+        print $"== done ($i), exit ($c)"
+        $code = $c
+        if $c != 0 {
+            break
+        }
+    }
+    rm --force (pass-file) # secrets never outlive the queue
+    $code | into string | save -f (done-file "queue")
+    exit $code
+}
+
+def check-impl [s: record] {
+
+    # printed explicitly: a bare `return` swallows whatever the last pipeline produced
+    rows-for $s | select id group task state detail | table --index=false | print
+}
+
+# split "seq a b k=v k2=v2" — ids never contain "=", kv args always do
+def seq-from-rest [rest: list<string>, s_in: record] {
+    let kvs = $rest | where {|i| $i =~ "=" }
+    let ids = $rest | where {|i| not ($i =~ "=") }
+    {
+        ids: $ids
+        s: (kv-apply $kvs $s_in)
+    }
+}
+
+# private script-mode verbs — `nu alx.nu list` dispatches "main list"
+def "main list" [--nuon, --state: string = "", --group: string = ""] {
+    let out = (list-impl (default-settings) $nuon $state $group)
+    # script mode: nothing auto-prints a subcommand's return value
+    if $nuon {
+        $out | print
+    } else {
+        $out | table --index=false | print
+    }
+}
+
+def "main plan" [id: string@task-id-comp] {
+    plan-impl $id (default-settings)
+}
+
+def "main run" [id: string@task-id-comp, --confirm: string = "", ...rest: string] {
+    let s = (kv-apply $rest (default-settings))
+    if $id == "iso.disk" {
+        iso-disk-guard $s $confirm
+    }
+    run-impl $id $s
+}
+
+def "main seq" [...rest: string] {
+    let q = (seq-from-rest $rest (default-settings))
+    seq-impl $q.ids $q.s
+}
+
+def "main check" [] {
+    check-impl (default-settings)
+}
+
+# use-mode verbs — after `use /g/alx/alx.nu` these are alx list / alx plan
+# / alx task-run / alx seq / alx check. ("main list" would register as
+# "alx main list"; the top-level exports are the friendly names.)
+export def list [--nuon, --state: string = "", --group: string = ""] {
+    list-impl (default-settings) $nuon $state $group
+}
+
+export def plan [id: string@task-id-comp] {
+    plan-impl $id (default-settings)
+}
+
+export def task-run [id: string@task-id-comp, --confirm: string = "", ...rest: string] {
+    let s = (kv-apply $rest (default-settings))
+    if $id == "iso.disk" {
+        iso-disk-guard $s $confirm
+    }
+    run-impl $id $s
+}
+
+export def seq [...rest: string] {
+    let q = (seq-from-rest $rest (default-settings))
+    seq-impl $q.ids $q.s
+}
+
+export def check [] {
+    check-impl (default-settings)
+}
+
+export def main [
+    --check,                 # one-shot status table, no TUI (legacy: = check)
     --plan: string = "",     # print what apply would do for one task id
     --run: string = "",      # internal: execute one task's plan (the TUI spawns this detached)
     --run-seq: string = "",  # internal: run ids in order, stop on first failure (one detached process)
@@ -3687,82 +4014,30 @@ def main [
         ) (if $user == "" { $base.user } else { $user }) $disk $base
     )
     if $plan != "" {
-        let t = (find-task $plan)
-        if ($t | is-empty) {
-            print $"unknown task '($plan)' — ids: ((tasks | get id | str join ', '))"
-            exit 1
-        }
-        print $"($t.id) — ($t.task)"
-        print $"does: ($t.does)"
-        plan-lines $t $s | each {|l| print $l }
+        plan-impl $plan $s
         return
     }
     if $run != "" {
-        let t = (find-task $run)
-        if ($t | is-empty) {
-            print $"unknown task '($run)'"
-            exit 1
-        }
-        if $run == "iso.disk" {
-            let dp = (disk-problems $s.disk)
-            if not ($dp | is-empty) {
-                print $"refusing iso.disk: ($dp | str join '; ')"
-                exit 33
-            }
-        }
-        mkdir (log-dir)
-        print $"== ($t.id): ($t.task)  [$((date now) | format date '%H:%M:%S')]"
-        let code = (exec-plan $t $s)
-        print $"== done, exit ($code)"
-        $code | into string | save -f (done-file $run)
-        exit $code
+        run-impl $run $s
+        return
     }
     if $run_seq != "" {
         let ids = $run_seq | split row "," | where {|i| not ($i | is-empty) }
-        let known = (not ($ids | is-empty)) and (not ($ids | any {|i| (find-task $i) | is-empty }))
-        if not $known {
-            print $"unknown task id in --run-seq '($run_seq)' — ids: ((tasks | get id | str join ', '))"
-            exit 1
-        }
-        if ($ids | any {|i| $i == "iso.disk" }) {
-            let dp = (disk-problems $s.disk)
-            if not ($dp | is-empty) {
-                print $"refusing iso.disk: ($dp | str join '; ')"
-                exit 33
-            }
-        }
-        mkdir (log-dir)
-        mut code = 0
-        for i in $ids {
-            let t = (find-task $i)
-            rm --force (log-file $i) (done-file $i)
-            "" | save -f (log-file $i) # log exists + no .done = "running" for the TUI
-            print $"== ($i): ($t.task)  [$((date now) | format date '%H:%M:%S')]"
-            let c = (exec-plan $t $s)
-            $c | into string | save -f (done-file $i)
-            print $"== done ($i), exit ($c)"
-            $code = $c
-            if $c != 0 {
-                break
-            }
-        }
-        rm --force (pass-file) # secrets never outlive the queue
-        $code | into string | save -f (done-file "queue")
-        exit $code
+        seq-impl $ids $s
+        return
     }
     if $check {
-        # printed explicitly: a bare `return` swallows whatever the last pipeline produced
-        rows-for $s | select status group task detail | table --index=false | print
-    } else {
-        if (root | is-empty) and ((int-or (q [id -u]) 1) != 0) {
-            print "alx needs root:  sudo nu alx.nu   (or --check for a read-only look)"
-            exit 1
-        }
-        try {
-            tui-main
-        } catch {|e|
-            print $"the TUI needs a real terminal — run with --check for a read-only look. error: ($e.msg)"
-            exit 1
-        }
+        check-impl $s
+        return
+    }
+    if (root | is-empty) and ((int-or (q [id -u]) 1) != 0) {
+        print "alx needs root:  sudo nu alx.nu   (or --check for a read-only look)"
+        exit 1
+    }
+    try {
+        tui-main
+    } catch {|e|
+        print $"the TUI needs a real terminal — run with --check for a read-only look. error: ($e.msg)"
+        exit 1
     }
 }
