@@ -3626,8 +3626,11 @@ def launch-seq [ids: list<string>, s: record] {
     let seqlog = (log-file "queue")
     rm --force $seqlog (done-file "queue")
     let idstr = $ids | str join ","
+    # resolve the runner from THIS process, never PATH: on the ISO the
+    # downloaded musl nu is not on PATH, and `setsid nu` used to die with
+    # "sh: nu: not found" inside the seqlog — the TUI stayed silent
     let cmd = (
-        "setsid nu '" + $SELF + "' --run-seq '" + $idstr + "' --hostname '" + $s.hostname + "' --swap " + ($s.swap | into string) + " --user '" + $s.user + "' --disk '" + $s.disk + "' > '" + $seqlog + "' 2>&1 < /dev/null &"
+        "setsid '" + $nu.current-exe + "' '" + $SELF + "' --run-seq '" + $idstr + "' --hostname '" + $s.hostname + "' --swap " + ($s.swap | into string) + " --user '" + $s.user + "' --disk '" + $s.disk + "' > '" + $seqlog + "' 2>&1 < /dev/null &"
     )
     ^sh -c $cmd | ignore
 }
