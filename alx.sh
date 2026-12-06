@@ -63,11 +63,34 @@ fi
 
 if ! command -v nu >/dev/null 2>&1; then
 	NU_BIN=""
-	# Preferred on x86_64: the static musl build. ~90 MB ONCE — a previous
-	# run's extraction stays in the cache and is reused, verified with
-	# --version so an interrupted download never poisons the next run.
-	if [ "$(uname -m)" = x86_64 ]; then
-		for cand in "$cache"/nu-*/nu; do
+	# Which nushell build? ALX_NU_VARIANT=musl|gnu|pacman skips the menu.
+	# musl: static, zero deps, default. gnu: static but glibc's faster
+	# allocator — try it if the TUI feels sluggish on musl. pacman: repo
+	# install (on the ISO a -Syu pulls kernel+firmware, 300+ MB).
+	# A previous run's extraction is reused, verified with --version so an
+	# interrupted download cannot poison the next run; each tarball
+	# unpacks into its own nu-*-musl / nu-*-gnu directory, so both
+	# variants can live side by side in the cache.
+	VARIANT="${ALX_NU_VARIANT:-}"
+	if [ -z "$VARIANT" ] && [ "$(uname -m)" = x86_64 ]; then
+		echo "alx: nushell is not installed — which build?"
+		echo "  1) static musl   ~90 MB, cached, no pacman  (default)"
+		echo "  2) static gnu    ~90 MB, cached, glibc malloc"
+		echo "  3) pacman        repo install; on the ISO pulls kernel+firmware"
+		printf 'choice [1-3, enter = 1]: '
+		read -r ans < /dev/tty 2>/dev/null || ans=1
+		case "$ans" in
+			2) VARIANT=gnu ;;
+			3) VARIANT=pacman ;;
+			*) VARIANT=musl ;;
+		esac
+	fi
+	case "$VARIANT" in
+	pacman)
+		NU_BIN=""
+		;;
+	*)
+		for cand in "$cache"/nu-*-"$VARIANT"*/nu; do
 			if [ -x "$cand" ] && "$cand" --version >/dev/null 2>&1; then
 				NU_BIN="$cand"
 				echo "alx: reusing the cached static nushell ($NU_BIN)."
@@ -75,18 +98,19 @@ if ! command -v nu >/dev/null 2>&1; then
 			fi
 		done
 		if [ -z "$NU_BIN" ]; then
-			NU_URL="${ALX_NU_URL:-https://github.com/nushell/nushell/releases/download/0.117.0/nu-0.117.0-x86_64-unknown-linux-musl.tar.gz}"
-			echo "alx: fetching the static nushell (musl) — no pacman needed…"
+			NU_URL="${ALX_NU_URL:-https://github.com/nushell/nushell/releases/download/0.117.0/nu-0.117.0-x86_64-unknown-linux-$VARIANT.tar.gz}"
+			echo "alx: fetching the static nushell ($VARIANT) — no pacman needed…"
 			if curl -fSL --retry 3 -o "$cache/nu.tar.gz" "$NU_URL" &&
 				tar -xzf "$cache/nu.tar.gz" -C "$cache"; then
-				NU_BIN=$(echo "$cache"/nu-*/nu | head -n1)
+				NU_BIN=$(echo "$cache"/nu-*-"$VARIANT"*/nu | head -n1)
 				chmod +x "$NU_BIN"
 				rm -f "$cache/nu.tar.gz"
 			else
 				echo "alx: static nushell download failed — falling back to pacman."
 			fi
 		fi
-	fi
+		;;
+	esac
 	if [ -z "$NU_BIN" ]; then
 		echo "alx: installing nushell (pacman -Syu: a bare -Sy is a partial upgrade —"
 		echo "     on a pinned live env whose repo moved on, nushell's deps cannot resolve)…"

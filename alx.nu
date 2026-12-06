@@ -2807,10 +2807,13 @@ def task-info [row: record] {
 }
 
 def log-lines [id: string] {
+
+    # the log pane re-runs this on every cursor move — a long queue log
+    # (pacman output) must not be parsed whole per scroll step
     if ($id | is-empty) {
         ""
     } else {
-        file-lines (log-file $id)
+        file-lines (log-file $id) | last 500
     }
 }
 

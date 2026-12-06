@@ -14,7 +14,12 @@ No `git`, no clone: the script downloads `alx.nu`, installs nushell if it is mis
 and runs the checklist as root. Nushell comes from the **static musl build**
 (x86_64, ~90 MB from GitHub releases — no repo sync, no keyring, no `-Syu`
 pulling kernel+firmware; override with `ALX_NU_URL`), falling back to pacman
-when the download fails or on non-x86_64. On the ISO it first enlarges the cowspace so nushell
+when the download fails or on non-x86_64. The extraction is cached in
+`~/.cache/alx` and reused — it downloads once. Prefer another build? Pick
+`2` (static gnu — glibc's faster allocator, worth trying if the TUI feels
+sluggish) or `3` (pacman) at the prompt, or set `ALX_NU_VARIANT=gnu|pacman`
+to skip the menu. Both static variants are cached side by side.
+On the ISO it first enlarges the cowspace so nushell
 fits. Run it again any time — every task is checked first, so finished work is simply
 reported as `✓ done`; after a reboot back into the ISO your answers are restored from
 `/mnt/etc/alx/iso.nuon` and the remaining tasks resume where they stopped.
