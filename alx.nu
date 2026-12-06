@@ -290,8 +290,15 @@ def stage-markers [] {
 
 # "iso" when any strong live-medium marker hits, "booted" otherwise
 def detect-stage [m: record] {
-    let iso = $m.run_archiso or ($m.fstype == "overlay") or ($m.cmdline =~ "archisolabel=|archisosearchuuid=")
-    if $iso { "iso" } else { "booted" }
+    # ALX_STAGE=iso|booted overrides detection — fixtures and tests on
+    # hosts whose root fs is an overlay (containers) would read as ISO
+    let o = $env.ALX_STAGE? | default ""
+    if $o == "iso" or $o == "booted" {
+        $o
+    } else {
+        let iso = $m.run_archiso or ($m.fstype == "overlay") or ($m.cmdline =~ "archisolabel=|archisosearchuuid=")
+        if $iso { "iso" } else { "booted" }
+    }
 }
 
 def stage [] {
@@ -2389,12 +2396,16 @@ def prefs-save [p: record] {
 
 def prefs-save-settings [s: record] {
     try {
+
+        # skip only travels when the caller supplies it — TUI form saves
+        # must never wipe a skip set they don't know about
+        let sk = if "skip" in $s { {skip: $s.skip} } else { {} }
         prefs-save ((prefs-load) | merge {
             hostname: $s.hostname
             swap: $s.swap
             user: $s.user
             disk: $s.disk
-        })
+        } | merge $sk)
     } catch {|_|
 
     }
@@ -2496,6 +2507,8 @@ def status-cell [r: record] {
         match $r.state {
             done => "✓"
             partial => "◐"
+            blocked => "-"
+            skipped => "-"
             _ => "✗"
         }
     }
@@ -2777,6 +2790,97 @@ def tools-missing [id: string] {
     $want | where {|b| (which $b | is-empty) }
 }
 
+# registry ids in dependency order — depends-on carries forward
+# references, so file order alone cannot drive a single dep-aware pass
+def topo-ids [] {
+    let ids = tasks | get id
+    mut placed = []
+    mut pending = $ids
+    while not ($pending | is-empty) {
+        let ready = ($pending | where {|i|
+            (depends-on $i | all {|d| $d in $placed })
+        })
+        if ($ready | is-empty) {
+            $placed = ($placed ++ $pending) # defensive: a cycle must not hang the build
+            break
+        } else {
+            $placed = ($placed ++ $ready)
+            $pending = ($pending | where {|i| not ($i in $ready) })
+        }
+    }
+    $placed
+}
+
+# the wizard's persistent skip-set (Q: skip survives reboots; reset with
+# alx reset-skip <id|all>)
+def skip-set [] {
+    let p = (prefs-load)
+    if "skip" in $p {
+        $p | get skip
+    } else {
+        []
+    }
+}
+
+def reset-skip-impl [id: string] {
+    mut keep = (skip-set)
+    if $id == "all" {
+        $keep = []
+    } else {
+        $keep = ($keep | where {|i| $i != $id })
+    }
+    let p = (prefs-load)
+    let p2 = (
+        if "skip" in $p {
+            $p | reject skip
+        } else {
+            $p
+        }
+    )
+    prefs-save ($p2 | insert skip $keep)
+    if ($keep | is-empty) {
+        print "skip set: (empty)"
+    } else {
+        print $"skip set: ($keep | str join ', ')"
+    }
+}
+
+# wizard entry: settings from prefs (what the TUI forms / CLI kv args
+# saved) on top of the defaults
+def settings-load [] {
+    let base = (default-settings)
+    let p = (prefs-load)
+    let host = (
+        if "hostname" in $p {
+            $p | get hostname
+        } else {
+            $base.hostname
+        }
+    )
+    let swap = (
+        if "swap" in $p {
+            $p | get swap | into string
+        } else {
+            ""
+        }
+    )
+    let user = (
+        if "user" in $p {
+            $p | get user
+        } else {
+            $base.user
+        }
+    )
+    let disk = (
+        if "disk" in $p {
+            $p | get disk
+        } else {
+            ""
+        }
+    )
+    settings-from $host $swap $user $disk $base | merge {skip: (skip-set)}
+}
+
 def check-all [s: record] {
     let ctx = (make-ctx $s)
     try {
@@ -2784,17 +2888,40 @@ def check-all [s: record] {
         $ctx | to nuon | save -f (ctx-cache)
         glob (log-dir | path join "plan-*.nuon") | each {|f| rm $f }
     } catch { null }
-    let rows = (tasks | each {|t|
-        let miss = (tools-missing $t.id)
+    # dep-aware single pass in topo order: a task whose prerequisites are
+    # not done skips its check entirely (it would fail on unmet
+    # preconditions anyway — on a fresh ISO this skips ~25 of 40 checks).
+    # results land in a map; rows come back in registry order for display.
+    let skipset = (skip-set)
+    mut res = {}
+    for id in (topo-ids) {
+        let miss = (tools-missing $id)
         let r = (if not ($miss | is-empty) {
             st "todo" $"missing tools: ($miss | str join ', ')"
         } else {
-            try {
-                do $t.check $ctx
-            } catch {|e|
-                st "partial" $"check failed: ($e.msg | str substring 0..60)"
+            let undone = (depends-on $id | where {|d|
+                not (($d in $res) and (($res | get $d).status == "done"))
+            })
+            if not ($undone | is-empty) {
+                st "blocked" $"needs: ($undone | str join ', ')"
+            } else {
+                try {
+                    do (find-task $id).check $ctx
+                } catch {|e|
+                    st "partial" $"check failed: ($e.msg | str substring 0..60)"
+                }
             }
         })
+        let r2 = (if ($id in $skipset) and ($r.status != "done") {
+            st "skipped" $r.detail
+        } else {
+            $r
+        })
+        $res = ($res | insert $id $r2)
+    }
+    let results = $res
+    let rows = (tasks | each {|t|
+        let r = $results | get $t.id
         let row = {
             id: $t.id
             group: $t.group
@@ -2813,20 +2940,7 @@ def check-all [s: record] {
         # shows a single column (full record survives submit — verified)
         $row | update task $"((status-cell $row))($t.prio? | default '') ($t.task)"
     })
-    # blocked: a not-done task says which prerequisites it is waiting for
-    let rows2 = ($rows | each {|row|
-        if ($row.state == "done") or $row.running {
-            $row
-        } else {
-            let missing = (missing-deps $row.id $rows)
-            if ($missing | is-empty) {
-                $row
-            } else {
-                $row | update detail $"needs: ($missing | str join ', ')"
-            }
-        }
-    })
-    $rows2
+    $rows
 }
 
 def find-task [id: string] {
@@ -2940,6 +3054,407 @@ def log-lines [id: string] {
         ""
     } else {
         file-lines (log-file $id) | last 500
+    }
+}
+
+# ---------- one-shot plan editing (wizard `e`, CLI `run --edit`) ----------
+def has-tty [] {
+    (q [sh -c "test -t 0 && echo 1"] | str trim) == "1"
+}
+
+# open $EDITOR on the rendered plan text; empty file content = abort
+def edit-text [text: string] {
+    let ed = $env.EDITOR? | default "vi"
+    let f = (mktemp -t alx-plan.XXXXXX)
+    $text | save -f $f
+    if ($text | str trim | is-empty) {
+        "\n" | save -f $f
+    }
+    ^sh -c $"($ed) '($f)' < /dev/tty > /dev/tty"
+    let out = (open --raw $f)
+    rm -f $f
+    $out
+}
+
+# render -> editor -> parse; returns {ok, steps?, text?, err?} — never runs
+def edit-steps [t: record, s: record] {
+    let txt = (render-plan $t $s)
+    let new = (edit-text $txt)
+    if (($new | str trim) | is-empty) {
+        {ok: false, err: "edit kosong — batal"}
+    } else {
+        let p = (parse-plan $new)
+        if not $p.ok {
+            {ok: false, err: $p.err}
+        } else {
+            {ok: true, steps: $p.steps, text: $new}
+        }
+    }
+}
+
+# wizard runner: special per-task prompts (parity with the TUI dialogs),
+# then run in-process. Returns {ok, code, s} — ok=false = refused before run.
+def fstab-keep-wizard [s: record] {
+    let src = if ("/run/alx/fstab.all" | path exists) { "/run/alx/fstab.all" } else { "/mnt/etc/fstab" }
+    if not ($src | path exists) {
+        print $"alx: ($src) tidak ada — fstab pakai keep default"
+        {ok: true, s: $s}
+    } else {
+        let mounts = (
+            open --raw $src
+            | lines
+            | where {|l| not (($l | str trim) | is-empty) and not ($l | str starts-with "#") }
+            | enumerate
+        )
+        print "mount berikut bisa dipertahankan:"
+        for m in $mounts {
+            let mp = (
+                $m.item
+                | split row " "
+                | where {|p| not ($p | is-empty)}
+                | get 1?
+                | default "?"
+            )
+            print $"  (($m.index + 1))) ($mp)"
+        }
+        let keepans = (
+            input "indeks yang dipertahankan, pisah koma (kosong = default): "
+            | str trim
+        )
+        if ($keepans | is-empty) {
+            {ok: true, s: $s}
+        } else {
+            let picks = ($keepans | split row "," | each {|i|
+                let n = try { ($i | str trim | into int) } catch { -1 }
+                if $n < 1 { null } else { $mounts | where index == ($n - 1) | get 0.item? | default null }
+            } | where {|x| $x != null } | each {|line|
+                $line | split row " " | where {|p| not ($p | is-empty)} | get 1? | default null
+            } | where {|x| $x != null } | uniq)
+            if ($picks | is-empty) {
+                print "alx: tidak ada indeks valid — pakai keep default"
+                {ok: true, s: $s}
+            } else {
+                $picks | to nuon | save -f "/run/alx/fstab-keep.nuon"
+                print $"alx: keep ($picks | str join ', ')"
+                {ok: true, s: $s}
+            }
+        }
+    }
+}
+
+def wizard-special [id: string, s: record] {
+    if $id == "iso.disk" {
+        print $"alx: wipe disk '($s.disk)' — ketik ulang namanya untuk konfirmasi:"
+        let typed = input "> " | str trim
+        if $typed != $s.disk {
+            print $"alx: konfirmasi '($typed)' != '($s.disk)' — tidak ada yang dijalankan"
+            {ok: false, s: $s}
+        } else {
+            {ok: true, s: $s}
+        }
+    } else if $id == "iso.passwd" or $id == "iso.sshd" {
+        let ok = (collect-passwords [$id] $s.user)
+        {ok: $ok, s: $s}
+    } else if $id == "iso.fstab" {
+        fstab-keep-wizard $s
+    } else {
+        {ok: true, s: $s}
+    }
+}
+
+def wizard-run-one [id: string, s: record] {
+    let sp = (wizard-special $id $s)
+    if not $sp.ok {
+        {ok: false, code: -1, s: $sp.s}
+    } else {
+        let t0 = (date now)
+        let code = (run-impl $id $sp.s [] --stay)
+        let d = ((date now) - $t0)
+        if $code == 0 {
+            print $"✓ ($id) — ($d) · log ((log-file $id))"
+        } else {
+            print $"✗ ($id) — exit ($code) · log ((log-file $id))"
+        }
+        {ok: true, code: $code, s: $sp.s}
+    }
+}
+
+# the linear wizard: propose the frontier task, act on single keys
+def next-impl [] {
+    if not (has-tty) {
+        print "alx: 'next' butuh terminal interaktif."
+        print "     lihat state: alx list --state todo · jalankan satu task: alx run <id> key=value"
+        exit 2
+    }
+    mut s = (settings-load)
+    mut auto = false
+    loop {
+        let rows = (check-all $s)
+        let skipset = (skip-set)
+        let one = (
+            $rows
+            | where {|r| $r.id not-in $skipset and ($r.state == "todo" or $r.state == "partial") }
+            | get 0?
+        )
+        if ($one | is-empty) {
+            let ndone = $rows | where state == "done" | length
+            let nskip = $skipset | length
+            let nrest = (
+                $rows
+                | where {|r| ($r.state == "todo" or $r.state == "partial") and $r.id not-in $skipset }
+                | length
+            )
+            let nblk = $rows | where state == "blocked" | length
+            print "── tidak ada lagi task yang diusulkan"
+            print $"   done ($ndone) · skip ($nskip) · sisa ($nrest) · blocked ($nblk)"
+            if $ndone > 0 {
+                print "   detail tiap task: alx list · yang di-skip: alx reset-skip <id>|all"
+            }
+            break
+        }
+        if not $auto {
+            let full = (find-task $one.id)
+            print ""
+            print $"── next: ($one.id) — ($full.task?)"
+            print $"   ($full.does? | default '')"
+            print $"   state ($one.state) ($"($one.detail? | default '')" | str trim | if ($in | is-empty) {''} else {'· ' + $in})"
+            print "   y jalankan · e edit plan · v lihat plan · s skip · a jalankan semua sisa · q keluar"
+            let k = (input listen)
+            let kn = $k.code? | default ""
+            if $kn == "q" or ($k.key_type? | default "") == "esc" {
+                break
+            } else if $kn == "a" {
+                $auto = true
+                continue
+            } else if $kn == "s" {
+                let ns = (
+                    $s
+                    | merge {skip: (($s.skip? | default [] | append $one.id) | uniq)}
+                )
+                prefs-save-settings $ns
+                $s = $ns
+                print $"alx: ($one.id) di-skip — buka lagi: alx reset-skip ($one.id)"
+                continue
+            } else if $kn == "v" {
+                print ""
+                print (render-plan $full $s)
+                continue
+            } else if $kn == "e" {
+                let e = (edit-steps $full $s)
+                if not $e.ok {
+                    print $"alx: ($e.err)"
+                    continue
+                }
+                print "--- plan hasil edit:"
+                print $e.text
+                let ok = input "jalankan hasil edit? [y/N] " | str trim
+                if $ok == "y" {
+                    let r = (wizard-run-one-steps $one.id $s $e.steps)
+                    $s = $r.s
+                    if $r.code != 0 {
+                        print "alx: berhenti di kegagalan pertama — perbaiki, lalu panggil lagi (resume dari marker)."
+                        break
+                    }
+                }
+                continue
+            } else if $kn != "y" {
+                continue
+            }
+        }
+        let r = (wizard-run-one $one.id $s)
+        $s = $r.s
+        if not $r.ok {
+            continue
+        }
+        if $r.code != 0 {
+            print "alx: berhenti di kegagalan pertama — perbaiki, lalu panggil lagi (resume dari marker)."
+            break
+        }
+    }
+}
+
+# like wizard-run-one but with edited steps (e path)
+def wizard-run-one-steps [id: string, s: record, steps: list<any>] {
+    let t0 = (date now)
+    let code = (run-impl $id $s $steps --stay)
+    let d = ((date now) - $t0)
+    if $code == 0 {
+        print $"✓ ($id) — ($d) · log ((log-file $id))"
+    } else {
+        print $"✗ ($id) — exit ($code) · log ((log-file $id))"
+    }
+    {ok: true, code: $code, s: $s}
+}
+
+# The edit contract (one-shot, never persisted): render the task's plan as
+# shell lines; whatever the user saves REPLACES the plan for this run only.
+# Directive comments carry the structured attrs:
+#   ## as <user>            run the following line(s) as that user
+#   ## chroot               run the following line(s) inside the target chroot
+#   ## write <path>         write file; content = following `| ` lines
+#   ## append <path>        append to file; optional `## unless <pattern>` guard
+# A directive stays in force until the next directive. Plain lines run via
+# sh -c. Saving empty text aborts (checked by the callers).
+
+# plan records -> editable text
+def render-plan [t: record, s: record] {
+    let ctx = (make-ctx $s)
+    mut out = ""
+    for step in (do $t.plan $ctx) {
+        if not ($step.as? | is-empty) {
+            $out = $out ++ $"\n## as ($step.as)"
+        }
+        if not ($step.ch? | is-empty) {
+            $out = $out ++ $"\n## chroot\n($step.ch)"
+        } else if not ($step.sh? | is-empty) {
+            $out = $out ++ $"\n($step.sh)"
+        } else if not ($step.write? | is-empty) {
+            $out = $out ++ $"\n## write ($step.write)"
+            for l in $step.content {
+                $out = $out ++ $"\n| ($l)"
+            }
+        } else if not ($step.append? | is-empty) {
+            $out = $out ++ $"\n## append ($step.append)"
+            if not ($step.unless? | is-empty) {
+                $out = $out ++ $"\n## unless ($step.unless)"
+            }
+            for l in $step.content {
+                $out = $out ++ $"\n| ($l)"
+            }
+        }
+    }
+    $out | str trim
+}
+
+# editable text -> plan records (same shapes exec-plan consumes)
+def parse-plan [text: string] {
+    mut steps = []
+    mut as_user = ""
+    mut in_ch = false
+    mut file = "" # pending write/append target
+    mut mode = "" # "write" | "append"
+    mut content = []
+    mut unless = ""
+    mut err = ""
+    for line in ($text | lines) {
+        let l = $line | str trim
+        if ($l | str starts-with "## ") {
+            let d = $l | str substring 3..
+            let w = $d | split row " " | first
+            let rest = $d | str substring (($w | str length) + 1)..
+            if $w == "as" {
+                if not ($file | is-empty) {
+                    $steps = (
+                        $steps ++ [
+                            {
+                                ($mode): $file
+                                content: $content
+                                unless: $unless
+                            }
+                        ]
+                    )
+                    $file = ""
+                    $mode = ""
+                    $content = []
+                    $unless = ""
+                }
+                $as_user = $rest
+                $in_ch = false
+            } else if $w == "chroot" {
+                if not ($file | is-empty) {
+                    $steps = (
+                        $steps ++ [
+                            {
+                                ($mode): $file
+                                content: $content
+                                unless: $unless
+                            }
+                        ]
+                    )
+                    $file = ""
+                    $mode = ""
+                    $content = []
+                    $unless = ""
+                }
+                $in_ch = true
+            } else if $w == "write" or $w == "append" {
+                if not ($file | is-empty) {
+                    $steps = (
+                        $steps ++ [
+                            {
+                                ($mode): $file
+                                content: $content
+                                unless: $unless
+                            }
+                        ]
+                    )
+                }
+                $file = $rest
+                $mode = $w
+                $content = []
+                $unless = ""
+            } else if $w == "unless" {
+                $unless = $rest
+            } else {
+                $err = $"unknown directive: ($l)"
+                break
+            }
+        } else if ($l | is-empty) {
+            continue
+        } else if ($l | str starts-with "| ") {
+            if ($file | is-empty) {
+                $err = $"content line outside write/append: ($l)"
+                break
+            }
+            $content = ($content ++ [
+                ($l | str substring 2..)
+            ])
+        } else {
+            if not ($file | is-empty) {
+                $steps = ($steps ++ [
+                    {
+                        ($mode): $file
+                        content: $content
+                        unless: $unless
+                    }
+                ])
+                $file = ""
+                $mode = ""
+                $content = []
+                $unless = ""
+            }
+            if $in_ch and (not ($as_user | is-empty)) {
+                $steps = ($steps ++ [
+                    {as: $as_user, ch: $l}
+                ])
+            } else if $in_ch {
+                $steps = ($steps ++ [
+                    {ch: $l}
+                ])
+            } else if not ($as_user | is-empty) {
+                $steps = ($steps ++ [
+                    {as: $as_user, sh: $l}
+                ])
+            } else {
+                $steps = ($steps ++ [
+                    {sh: $l}
+                ])
+            }
+        }
+    }
+    if not ($file | is-empty) {
+        $steps = ($steps ++ [
+            {
+                ($mode): $file
+                content: $content
+                unless: $unless
+            }
+        ])
+    }
+    if not ($err | is-empty) {
+        {ok: false, err: $err}
+    } else {
+        {ok: true, steps: $steps}
     }
 }
 
@@ -3788,6 +4303,8 @@ def classify-rows [rows: table, qalive: bool] {
             "running"
         } else if $row.state == "done" {
             "done"
+        } else if $row.state == "skipped" {
+            "skipped"
         } else if not ($blocked | is-empty) {
             "blocked"
         } else if $row.state == "partial" {
@@ -3910,25 +4427,39 @@ def plan-impl [id: string, s: record] {
     plan-lines $t $s | each {|l| print $l }
 }
 
-def run-impl [id: string, s: record] {
+def run-impl [
+    id: string
+    s: record
+    steps: list<any> = []
+    --stay
+] {
     let t = (find-task $id)
     if ($t | is-empty) {
         print $"unknown task '($id)'"
         exit 1
     }
+    # --stay: the wizard runs tasks in-process — return the code, don't exit
+    # update+closure-capture breaks in 0.117 ("Can't convert to Closure");
+    # merge with a literal closure works
+    let plan_t = if ($steps | is-empty) {
+        $t
+    } else {
+        $t | merge {plan: {|| $steps }}
+    }
     if $id == "iso.disk" {
         let dp = (disk-problems $s.disk)
         if not ($dp | is-empty) {
             print $"refusing iso.disk: ($dp | str join '; ')"
+            if $stay { return 33 }
             exit 33
         }
     }
     mkdir (log-dir)
     print $"== ($t.id): ($t.task)  [$((date now) | format date '%H:%M:%S')]"
-    let code = (exec-plan $t $s)
+    let code = (exec-plan $plan_t $s)
     print $"== done, exit ($code)"
     $code | into string | save -f (done-file $id)
-    exit $code
+    if $stay { $code } else { exit $code }
 }
 
 def seq-impl [ids: list<string>, s: record] {
@@ -3995,12 +4526,21 @@ def "main plan" [id: string@task-id-comp] {
     plan-impl $id (default-settings)
 }
 
-def "main run" [id: string@task-id-comp, --confirm: string = "", ...rest: string] {
+def "main run" [
+    id: string@task-id-comp
+    --confirm: string = ""
+    --edit
+    ...rest: string
+] {
     let s = (kv-apply $rest (default-settings))
     if $id == "iso.disk" {
         iso-disk-guard $s $confirm
     }
-    run-impl $id $s
+    if $edit {
+        run-edited-flow $id $s
+    } else {
+        run-impl $id $s
+    }
 }
 
 def "main seq" [...rest: string] {
@@ -4023,12 +4563,21 @@ export def plan [id: string@task-id-comp] {
     plan-impl $id (default-settings)
 }
 
-export def task-run [id: string@task-id-comp, --confirm: string = "", ...rest: string] {
+export def task-run [
+    id: string@task-id-comp
+    --confirm: string = ""
+    --edit
+    ...rest: string
+] {
     let s = (kv-apply $rest (default-settings))
     if $id == "iso.disk" {
         iso-disk-guard $s $confirm
     }
-    run-impl $id $s
+    if $edit {
+        run-edited-flow $id $s
+    } else {
+        run-impl $id $s
+    }
 }
 
 export def seq [...rest: string] {
@@ -4038,6 +4587,80 @@ export def seq [...rest: string] {
 
 export def check [] {
     check-impl (default-settings)
+}
+
+export def next [] {
+    next-impl
+}
+
+def "main next" [] {
+    next-impl
+}
+
+def "main tui" [] {
+    tui-guarded
+}
+
+def "main reset-skip" [id: string = ""] {
+    if $id == "" {
+        print "usage: alx reset-skip <id|all>"
+    } else {
+        reset-skip-impl $id
+        print $"alx: skip dibuka — (($id))"
+    }
+}
+
+# the TUI stays reachable and frozen — it just lost the default slot
+def tui-guarded [] {
+    if (root | is-empty) and ((int-or (q [id -u]) 1) != 0) {
+        print "alx needs root:  sudo nu alx.nu tui   (or: nu alx.nu list --nuon)"
+        exit 1
+    }
+    try {
+        tui-main
+    } catch {|e|
+        print $"the TUI needs a real terminal. error: ($e.msg)"
+        exit 1
+    }
+}
+
+# CLI edited run: render -> $EDITOR -> parse -> confirm -> run once
+def run-edited-flow [id: string, s: record] {
+    if not (has-tty) {
+        print "alx: --edit butuh terminal interaktif ($EDITOR)"
+        exit 2
+    }
+    let t = (find-task $id)
+    if ($t | is-empty) {
+        print $"unknown task '($id)'"
+        exit 1
+    }
+    let e = (edit-steps $t $s)
+    if not $e.ok {
+        print $"alx: ($e.err)"
+        exit 1
+    }
+    print "--- plan hasil edit:"
+    print $e.text
+    let ok = input "jalankan hasil edit? [y/N] " | str trim
+    if $ok != "y" {
+        print "alx: batal"
+        exit 0
+    }
+    run-impl $id $s $e.steps
+}
+
+export def tui [] {
+    tui-guarded
+}
+
+export def reset-skip [id: string = ""] {
+    if $id == "" {
+        print "usage: alx reset-skip <id|all>"
+    } else {
+        reset-skip-impl $id
+        print $"alx: skip dibuka — (($id))"
+    }
 }
 
 export def main [
@@ -4078,13 +4701,8 @@ export def main [
         return
     }
     if (root | is-empty) and ((int-or (q [id -u]) 1) != 0) {
-        print "alx needs root:  sudo nu alx.nu   (or --check for a read-only look)"
+        print "alx needs root:  sudo nu alx.nu   (or: nu alx.nu list --nuon)"
         exit 1
     }
-    try {
-        tui-main
-    } catch {|e|
-        print $"the TUI needs a real terminal — run with --check for a read-only look. error: ($e.msg)"
-        exit 1
-    }
+    next-impl
 }

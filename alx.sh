@@ -153,6 +153,27 @@ if [ "$#" -eq 0 ]; then
 	echo "    sudo nu $cache/alx.nu seq <id>… [key=value …]  # ordered queue · --help for all"
 fi
 
+# Mode pick — only when run bare (args = machine passthrough, stay quiet).
+# ALX_MODE=wizard|tui|help skips the prompt.
+MODE="${ALX_MODE:-}"
+if [ "$#" -eq 0 ] && [ -z "$MODE" ] && { [ -t 0 ] || [ -r /dev/tty ]; }; then
+	printf 'alx: 1) wizard (Enter)  2) TUI  3) CLI help: '
+	read -r MODE < /dev/tty || MODE=""
+fi
+case "$MODE" in
+	tui|2)
+		set -- "$@" tui ;;
+	help|3)
+		echo "alx CLI (tanpa TUI):"
+		echo "  sudo nu $cache/alx.nu next                          # the wizard: one task at a time"
+		echo "  sudo nu $cache/alx.nu list [--state todo|done|blocked|partial] [--group iso] [--nuon]"
+		echo "  sudo nu $cache/alx.nu plan <id>                     # print the plan without running"
+		echo "  sudo nu $cache/alx.nu run <id> key=value … [--edit] # one task · --edit opens \$EDITOR"
+		echo "  sudo nu $cache/alx.nu seq <id>… [key=value …]       # ordered queue"
+		echo "  sudo nu $cache/alx.nu check · reset-skip <id|all> · tui"
+		exit 0 ;;
+esac
+
 # The TUI needs a real terminal on stdin. Under `curl … | sh` stdin is the
 # script pipe (already consumed), so re-attach it to the controlling tty —
 # otherwise key presses leak to the outer shell and the TUI never sees them.

@@ -170,7 +170,7 @@ expect "settings empty disk falls back" $bad.disk ""
 
 # --- fstab-gaps (shared by storage.fstab + iso.fstab) -----------------------------
 
-with-env {ALX_ROOT: $fx} {
+with-env {ALX_ROOT: $fx, ALX_STAGE: "booted"} {
     let fstab = (sp etc fstab)
     let subvol_lines = ($SUBVOLS | each {|s|
         $"UUID=x /mnt btrfs noatime,compress=zstd:1,subvol=/($s) 0 0"
@@ -500,7 +500,9 @@ expect "registry every task has check+plan" (
 ) true
 expect "iso tasks registered" (tasks-iso | length) 16
 expect "iso group uniform" (tasks-iso | all {|t| $t.group == "iso" }) true
-expect "booted count" (tasks | length) 27
+expect "booted count" (
+    with-env {ALX_STAGE: "booted"} { tasks | length }
+) 27
 
 # --- disk-problems against the fake binaries ---------------------------------------
 
@@ -527,7 +529,7 @@ with-env {PATH: $newpath} {
 expect "fstab-default-keep 13" (fstab-default-keep | length) 13
 
 # --- preferences: scaffold file + pref-driven plans -------------------------
-with-env {ALX_ROOT: $fx} {
+with-env {ALX_ROOT: $fx, ALX_STAGE: "booted"} {
     # no prefs file yet -> defaults
     expect "pref default keymap" (pref (prefs-load) "keymap" "us") "us"
     expect "pref default keep empty" (pref (prefs-load) "keep-mounts" []) []
@@ -605,6 +607,7 @@ with-env {PATH: $newpath} {
 # ALX_ROOT routes write/append into the fixture; ALX_DRY records commands
 with-env {
     ALX_ROOT: $fx
+    ALX_STAGE: "booted"
     ALX_DRY: "1"
     ALX_DRY_LOG: ($work | path join "dry.log")
 } {
@@ -687,6 +690,118 @@ with-env {
     expect "exec append lands when unless misses" (open --raw (sp etc other.conf)) "one\ntwo\n"
 }
 
+# --- dep-aware topo + skip set -------------------------------------------------
+# topo covers the registry exactly once, deps ordered before dependents
+let tids = (topo-ids)
+expect "topo covers the registry once" ($tids | length) (tasks | length)
+expect "topo has no dupes" ($tids | uniq -d | length) 0
+let im = (
+    $tids
+    | enumerate
+    | where item == iso.mount
+    | get 0.index
+)
+
+let is = (
+    $tids
+    | enumerate
+    | where item == iso.subvol
+    | get 0.index
+)
+expect "topo orders iso.subvol before iso.mount" ($im > $is) true
+
+# classify: skipped state survives, done beats it
+expect "classify: skipped state survives" (
+    classify-rows [{id: "t", state: "skipped", running: false}] false | get 0 | get state
+) "skipped"
+expect "classify: done beats skipped" (
+    classify-rows [{id: "t", state: "done", running: false}] false | get 0 | get state
+) "done"
+
+# --- plan text: render + parse round-trip (the edit engine) --------------------
+let rt_s = {
+    hostname: "alxbox"
+    swap: 16
+    user: "ua"
+    timezone: "Asia/Jakarta"
+    locales: ["en_US.UTF-8 UTF-8"]
+    keymap: "us"
+    disk: "nvme0n1"
+    "sudoers-mode": "nopasswd"
+    "firmware-pkgs": []
+    pkgs: []
+    "reflector-args": ""
+    skip: []
+}
+
+let rt_task = {
+    id: "rt"
+    group: "rt"
+    task: "rt"
+    kind: "apply"
+    prio: 1
+    arch: "any"
+    does: ""
+    hint: ""
+    check: {|_| st "todo" "" }
+    plan: {|_|
+        [
+            {sh: "echo plain"}
+            {ch: "locale-gen"}
+            {as: "ua", sh: "systemctl --user status"}
+            {as: "ua", ch: "whoami"}
+            {
+                write: "/tmp/rt-file"
+                content: ["one" "two"]
+            }
+            {
+                append: "/tmp/rt-app"
+                content: ["app"]
+                unless: "^app"
+            }
+        ]
+    }
+}
+
+let rt_text = (render-plan $rt_task $rt_s)
+let rt_p = (parse-plan $rt_text)
+expect "round-trip parses" $rt_p.ok true
+expect "round-trip keeps 6 steps" ($rt_p.steps | length) 6
+expect "step0 stays sh" ($rt_p.steps | get 0 | get sh?) "echo plain"
+expect "step1 stays ch" ($rt_p.steps | get 1 | get ch?) "locale-gen"
+expect "step2 carries as" ($rt_p.steps | get 2 | get as?) "ua"
+expect "step3 carries as+ch" ($rt_p.steps | get 3 | get ch?) "whoami"
+expect "write keeps content" ($rt_p.steps | get 4 | get content) ["one" "two"]
+expect "append keeps unless" ($rt_p.steps | get 5 | get unless?) "^app"
+
+# re-rendering parsed steps must be a fixed point (stable across edits)
+let rt_task2 = $rt_task | merge {plan: {|| $rt_p.steps }}
+let rt_text2 = (render-plan $rt_task2 $rt_s)
+expect "re-render is a fixed point" $rt_text2 $rt_text
+
+# parse refuses garbage instead of guessing
+(expect
+    "unknown directive is an error"
+    (parse-plan "## bogus x\necho hi").ok
+    false
+)
+expect "content line outside write is an error" (parse-plan "| stray").ok false
+expect "empty text parses to zero steps" (parse-plan "   ").steps []
+
+# skip set lives in prefs — scaffold it by hand under the fixture root
+# (the tests never touch the real /run/alx prefs path)
+with-env {ALX_ROOT: $fx, ALX_STAGE: "booted"} {
+    mkdir ($fx | path join "etc" "alx")
+    let pf = $fx | path join "etc" "alx" "prefs.nuon"
+    {hostname: "pc", swap: 16, user: "ua", disk: "nvme0n1", skip: ["iso.disk" "iso.swap"]}
+    | to nuon | save -f $pf
+    expect "skip-set reads prefs" (skip-set) ["iso.disk" "iso.swap"]
+    {hostname: "pc", swap: 16, user: "ua", disk: "nvme0n1", skip: ["iso.swap"]}
+    | to nuon | save -f $pf
+    expect "skip-set drops reset ids" (skip-set) ["iso.swap"]
+    "" | save -f $pf
+}
+
 # --- summary -------------------------------------------------------------------------
 
 let fails = (fail-count)
@@ -727,7 +842,7 @@ expect "kv-parse keeps = and spaces in values" (
 # kv-apply through the same set-pref as the TUI forms: hyphen aliases
 # normalize, locales split on spaces, swap lands as an int — in prefs AND
 # in the returned settings
-with-env {ALX_ROOT: $fx} {
+with-env {ALX_ROOT: $fx, ALX_STAGE: "booted"} {
     let s2 = (kv-apply [
         "sudoers-mode=password"
         "extra-locales=fr_FR.UTF-8 de_DE.UTF-8"
