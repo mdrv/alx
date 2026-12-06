@@ -12,7 +12,17 @@ set -eu
 BASE="${ALX_BASE:-https://mdrv.github.io/alx}"
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/alx"
 mkdir -p "$cache"
-curl -fsSL "$BASE/alx.nu" -o "$cache/alx.nu"
+# always try the fresh checklist; fall back to the cached copy when the
+# network is down (set -eu would otherwise kill the script even though a
+# cached alx.nu would run fine)
+if curl -fsSL --retry 2 "$BASE/alx.nu" -o "$cache/alx.nu.new" 2>/dev/null; then
+	mv "$cache/alx.nu.new" "$cache/alx.nu"
+elif [ -f "$cache/alx.nu" ]; then
+	echo "alx: download failed — reusing the cached checklist ($cache/alx.nu)."
+else
+	echo "alx: could not fetch alx.nu and no cached copy exists at $cache/alx.nu." >&2
+	exit 1
+fi
 
 # Offer the external-SSD pacman cache (mdrv keeps pkg+sync under
 # n/pacman/x86_64 on a removable SSD). Without it pacman downloads everything
@@ -129,6 +139,18 @@ if ! command -v nu >/dev/null 2>&1; then
 	fi
 else
 	NU_BIN="nu"
+fi
+
+# The checklist file is cached — the TUI is optional. Every task id is
+# addressable from the CLI; args pass straight through ("$@" below), so
+#   curl -fsSL https://mdrv.github.io/alx/alx.sh | sh -s -- list --state todo
+# works too. Keep quiet when args are given: the output is piped.
+if [ "$#" -eq 0 ]; then
+	echo "alx: cached in $cache — alx.nu runs without this wrapper too:"
+	echo "    sudo nu $cache/alx.nu list    # --state todo|done|blocked|partial · --group · --nuon"
+	echo "    sudo nu $cache/alx.nu plan <id>          # what a task would do"
+	echo "    sudo nu $cache/alx.nu run <id> key=value …   # one task, form args"
+	echo "    sudo nu $cache/alx.nu seq <id>… [key=value …]  # ordered queue · --help for all"
 fi
 
 # The TUI needs a real terminal on stdin. Under `curl … | sh` stdin is the

@@ -3378,6 +3378,30 @@ def fstab-keep-flow [] {
 # body is a task card: what/why, prerequisite live states, the plan.
 # The card renders through preview (textbox is single-line only), fed by
 # a 1-row sliver table; form textboxes sit under the card.
+# in-TUI refusal: the gate messages used to print to the hidden stdout
+# under the fullscreen TUI — enter looked like it did nothing while the
+# reason was invisible. Show it as a small dialog instead, and keep a
+# copy on disk for post-mortem (nu alx.nu list + /tmp/alx/refusals.log).
+def refuse-tui [lines: list<string>] {
+    try {
+        mkdir (log-dir)
+        ($lines | str join "\n") | save --append (log-dir | path join "refusals.log")
+    } catch { null }
+    let msg = $lines | str join "\n"
+    [
+        {txt: $msg}
+    ]
+    | tui split --vertical --sizes [1 1fr] [
+        (tui table --id src --columns [txt])
+        (tui preview --id card --from src {|r| $r.txt })
+    ]
+    | tui label --status "nothing ran · enter/q: back to the list"
+    | tui bind q {|_| {action: quit} }
+    | tui bind enter {|_| {action: submit, selected: []} }
+    | tui run --dialog --size [90 16]
+    | ignore
+}
+
 def details-tui [row: record, s: record, rows: list<any>] {
     let fields = (form-fields $row $s)
     let n = $fields | length
@@ -3390,12 +3414,17 @@ def details-tui [row: record, s: record, rows: list<any>] {
             tui textbox --id $e.item.id --title $e.item.title --value $e.item.value
         }
     })
+    mut status = "enter: apply values + run this task · q: back"
+    let blocked = missing-deps ($row.id? | default "") $rows
+    if not ($blocked | is-empty) {
+        $status = $"blocked — needs: ($blocked | str join ', ') · enter explains · q: back"
+    }
     [$row]
     | tui split --vertical --sizes $sizes ([
         (tui table --id src --columns [st])
         (tui preview --id card --from src {|r| task-card $r $s $rows })
     ] ++ $boxes)
-    | tui label --status "enter: apply values + run this task · q: back"
+    | tui label --status $status
     | tui bind q {|_| {action: quit} }
     | tui bind enter {|_| {action: submit, selected: []} }
     | tui run --dialog --size [110 32]
@@ -3522,8 +3551,7 @@ def details-flow [one: record, s_in: record, rows: list<any>] {
     let a = (apply-form $one $d $s_in)
     let missing = (missing-deps $one.id $rows)
     if not ($missing | is-empty) {
-        print $"alx: ($one.id) is blocked — run (($missing | str join ', ')) first — x runs it, enter opens details"
-        sleep 4sec
+        refuse-tui [$"($one.id) is blocked — run ($missing | str join ', ') first"]
         return $a.s
     }
     launch-checked [$one.id] $a.s $a.typed
@@ -3534,9 +3562,14 @@ def confirm-tui [picked: list<any>, s: record] {
     let items = $picked | each {|r| {id: $r.id, label: $r.task} }
     let wiping = $picked | any {|r| $r.id == "iso.disk" }
     let sizes = (if $wiping { [42 1fr 3] } else { [42 1fr] })
-    let foot = (
-        if $wiping { $"type '($s.disk)' below, then enter · esc/q: cancel" } else { "enter: run all listed · esc/q: cancel" }
-    )
+    mut foot = (if $wiping {
+        $"type '($s.disk)' below, then enter · esc/q: cancel"
+    } else {
+        "enter: run all listed · esc/q: cancel"
+    })
+    if (needs-passwd ($picked | get id)) {
+        $foot = $"($foot) · password prompts are hidden — type blind, enter"
+    }
     mut ui = [
         (tui select --id pick --display label --title "run these?")
         (tui preview --id plan --title "plan" {|row|
@@ -3556,30 +3589,33 @@ def confirm-tui [picked: list<any>, s: record] {
 }
 
 # hidden prompts before a queue that needs passwords; 0600 tmpfs, never logged
+# true = passwords staged in the tmpfs pass-file · false = user aborted
+# (an empty answer used to `exit 1` and take the whole TUI down with it)
 def collect-passwords [ids: list<string>, user: string] {
     if not (needs-passwd $ids) {
-        ""
+        true
     } else {
         let need_user = $ids | any {|i| $i == "iso.passwd" }
         print ""
         let rp = input --suppress-output "root password: " | str trim
         let uok = ($rp | is-empty) == false
-        if $uok and $need_user {
+        if not $uok {
+            false
+        } else if $need_user {
             let up = input --suppress-output $"password for ($user): " | str trim
             if ($up | is-empty) {
-                print "empty password — queue aborted"
-                exit 1
+                false
+            } else {
+                mkdir "/run/alx"
+                $"root:($rp)\n($user):($up)\n" | save -f (pass-file)
+                ^chmod 600 (pass-file)
+                true
             }
-            mkdir "/run/alx"
-            $"root:($rp)\n($user):($up)\n" | save -f (pass-file)
-            ^chmod 600 (pass-file)
-        } else if $uok {
+        } else {
             mkdir "/run/alx"
             $"root:($rp)\n" | save -f (pass-file)
             ^chmod 600 (pass-file)
-        } else {
-            print "empty password — queue aborted"
-            exit 1
+            true
         }
     }
 }
@@ -3600,19 +3636,23 @@ def launch-seq [ids: list<string>, s: record] {
 # safety (typed = the confirmation string; "" = skip the check), prefs
 # persistence, fstab keep flow, passwords, sequential launch
 def launch-checked [ids: list<string>, s: record, typed: string] {
-    # blocked tasks refuse to run — name the first missing prerequisite
+    # blocked tasks refuse to run — name the first missing prerequisite.
+    # every refusal surfaces as a dialog: the old prints went to the
+    # hidden stdout under the fullscreen TUI and looked like "enter
+    # does nothing"
     let rows = (check-all $s)
     for i in $ids {
         let missing = (missing-deps $i $rows)
         if not ($missing | is-empty) {
-            print $"alx: ($i) is blocked — run (($missing | str join ', ')) first"
+            refuse-tui [$"($i) is blocked — run ($missing | str join ', ') first"]
             return
         }
     }
     if (in-iso) {
         let bad = (gate-refusals)
         if not ($bad | is-empty) {
-            print ($bad | each {|l| $"GATE: ($l)" } | str join "\n")
+            let msgs = $bad | each {|l| $"gate: ($l)" }
+            refuse-tui $msgs
             return
         }
     }
@@ -3620,12 +3660,12 @@ def launch-checked [ids: list<string>, s: record, typed: string] {
     if $wiping {
         let dp = (disk-problems $s.disk)
         if not ($dp | is-empty) {
-            print $"disk unsafe: ($dp | str join '; ')"
+            refuse-tui [$"disk unsafe: ($dp | str join '; ')"]
             return
         }
         let want = $s.disk | str trim | str replace --regex "^/dev/" ""
         if $typed != $want {
-            print $"confirmation '($typed)' != '($want)' — nothing ran"
+            refuse-tui [$"confirmation '($typed)' != '($want)' — nothing ran"]
             return
         }
     }
@@ -3634,7 +3674,11 @@ def launch-checked [ids: list<string>, s: record, typed: string] {
         let keep = (fstab-keep-flow)
         print $"fstab keep: ($keep | str join ' ')"
     }
-    collect-passwords $ids $s.user
+    let pok = (collect-passwords $ids $s.user)
+    if not $pok {
+        refuse-tui ["queue aborted — empty password"]
+        return
+    }
     launch-seq $ids $s
 }
 

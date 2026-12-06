@@ -103,7 +103,10 @@ with the new value. `ALX_HOSTNAME`, `ALX_SWAP`, `ALX_USER` and `ALX_DISK` preset
 
 Picked tasks run sequentially in one detached process (`--run-seq`): first failure
 stops the queue, every task keeps its log in `/tmp/alx/<task>.log`. Nothing is ever
-applied without the confirm step.
+applied without the confirm step. Every refusal — a blocked task, an unsafe disk,
+a typed confirmation that doesn't match — shows up as a dialog with the reason
+(they also land in `/tmp/alx/refusals.log`); nothing silently no-ops, and an
+aborted password prompt aborts the queue, not the TUI.
 
 ## Without the TUI
 
@@ -141,6 +144,13 @@ alx task-run base.vconsole keymap=de
 Task ids complete with `tab` in that mode. The original long flags
 (`--check --plan --run --run-seq --hostname --swap --user --disk`) stay frozen —
 the TUI's detached queue spawns them internally.
+
+The `curl | sh` wrapper downloads alx.nu into `~/.cache/alx/` (falls back to
+the cached copy when the network is down) and prints the path plus the CLI
+examples above before starting the TUI — so from the installed system you can
+run `sudo nu ~/.cache/alx/alx.nu list --state todo` directly, without the
+wrapper. Passing args skips the TUI entirely:
+`curl -fsSL https://mdrv.github.io/alx/alx.sh | sh -s -- list --state todo`.
 
 ## Developing
 
