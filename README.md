@@ -107,13 +107,40 @@ applied without the confirm step.
 
 ## Without the TUI
 
+Every task id works from the command line, in two modes. Script mode:
+
 ```sh
-sudo nu alx.nu                       # the TUI
-sudo nu alx.nu --check               # the table, printed, and exit
-sudo nu alx.nu --plan iso.pacstrap   # what a task would do, as commands
-sudo nu alx.nu --run base.user       # do it (used by the queue itself)
-sudo nu alx.nu --run-seq iso.fs,iso.subvol,iso.mount  # ordered, stop on failure
+sudo nu alx.nu list                        # one row per task: id group task kind prio state blocked detail running last
+sudo nu alx.nu list --state todo           # running done blocked partial todo
+sudo nu alx.nu list --group iso --nuon     # machine-readable: | from nuon
+sudo nu alx.nu plan iso.pacstrap           # what a task would do, as commands
+sudo nu alx.nu check                       # short status table (legacy --check does the same)
+sudo nu alx.nu run base.vconsole keymap=de extra-locales="fr_FR.UTF-8 de_DE.UTF-8"
+sudo nu alx.nu seq iso.fs,iso.subvol,iso.mount   # legacy flag form still works
+sudo nu alx.nu seq iso.fs iso.subvol iso.mount swap=16   # ids + key=value args
 ```
+
+`run`/`seq` take `key=value` pairs for the same fields the TUI dialogs edit
+(`hostname swap user disk timezone locales keymap sudoers_mode firmware_pkgs
+pkgs reflector_args` — hyphenated prefs names like `extra-locales` work too).
+Values land in the same prefs file the TUI writes, so a value set from the CLI
+is prefilled in the TUI dialog and vice versa. `iso.disk` additionally demands
+`--confirm <disk>` — the disk name typed back, exactly like the TUI's wipe
+confirmation. Passwords are never accepted on the command line.
+
+As a Nushell module the verbs return real values you can pipe:
+
+```nu
+use /path/to/alx.nu
+alx list --state todo | where kind == apply | select id blocked
+alx list --nuon | from nuon | where state == blocked
+alx plan base.locale
+alx task-run base.vconsole keymap=de
+```
+
+Task ids complete with `tab` in that mode. The original long flags
+(`--check --plan --run --run-seq --hostname --swap --user --disk`) stay frozen —
+the TUI's detached queue spawns them internally.
 
 ## Developing
 
