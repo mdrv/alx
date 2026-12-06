@@ -83,7 +83,42 @@ The ISO layout is fixed by design: GPT, ESP 1 GiB at `/boot`, btrfs root with
 `ja_JP.UTF-8`, keymap `us`, groups `wheel,realtime,uucp,systemd-journal`. Per-device
 tweaks belong in `~/.u.nuon` and the u27 dotfiles afterwards.
 
-## Keys
+## The wizard (default)
+
+Bare `nu alx.nu` (or `alx next`) walks the queue one task at a time — the
+frontier is the first task whose dependencies are all done and whose check
+still fails. Dependencies that are not done yet are never even checked:
+their rows show `-` / `blocked` instead of `✗`. Checks run once per task
+proposal, so each step answers in about a second instead of a full-table
+rescan.
+
+```
+── next: iso.disk — partition DISK (WIPES IT)
+   sgdisk --zap-all <disk>; ESP 1 GiB (ef00) + root, rest
+   state todo · missing tools: sgdisk
+   y jalankan · e edit plan · v lihat plan · s skip · a jalankan semua sisa · q keluar
+```
+
+| key | action                                                                                    |
+| --- | ----------------------------------------------------------------------------------------- |
+| `y` | run this task (special flows keep their guards: wipe confirm, passwords, fstab keep-list) |
+| `e` | edit the plan text in `$EDITOR` first, then run the edited version once (never persisted) |
+| `v` | show the plan text                                                                        |
+| `s` | skip this task — persisted in prefs until `alx reset-skip <id\|all>` opens it again       |
+| `a` | run all remaining tasks, stop at the first failure (never edits)                          |
+| `q` | quit (summary shows done / skipped / left, and a reboot hint at `iso.finish`)             |
+
+Execution is foreground and streaming: `== id: task` headers, per-step lines,
+`✓ id — 3s · log /tmp/alx/<id>.log` at the end. Nothing detaches, so Ctrl-C
+is bounded to the current task. The plan text under `e` is the real renderer
+output — lines run via `sh -c` in task context, and `## chroot` /
+`## as <user>` comment directives carry chroot/user context; saving empty
+aborts instead of running.
+
+## TUI (`alx tui`)
+
+The full-screen TUI is frozen here — it lost the default slot but keeps
+working for people who prefer the table view.
 
 | key           | action                                                                                                   |
 | ------------- | -------------------------------------------------------------------------------------------------------- |
@@ -96,6 +131,10 @@ tweaks belong in `~/.u.nuon` and the u27 dotfiles afterwards.
 | `r`           | re-run every check                                                                                       |
 | `tab`         | move between the settings fields and the list                                                            |
 | `q`           | quit                                                                                                     |
+
+Wizard skips are invisible in the TUI list except through the `state`
+column (`skipped`), and `reset-skip` opens them from either side — both
+surfaces read the same prefs.
 
 The fields on top — disk (ISO only), hostname, swap size (GiB), user name — drive every
 plan that depends on them. Edit one, press `enter` in it, and the list is rechecked
@@ -119,8 +158,11 @@ sudo nu alx.nu list --group iso --nuon     # machine-readable: | from nuon
 sudo nu alx.nu plan iso.pacstrap           # what a task would do, as commands
 sudo nu alx.nu check                       # short status table (legacy --check does the same)
 sudo nu alx.nu run base.vconsole keymap=de extra-locales="fr_FR.UTF-8 de_DE.UTF-8"
+sudo nu alx.nu run base.locale --edit            # edit the plan text in $EDITOR, then run it once
 sudo nu alx.nu seq iso.fs,iso.subvol,iso.mount   # legacy flag form still works
 sudo nu alx.nu seq iso.fs iso.subvol iso.mount swap=16   # ids + key=value args
+sudo nu alx.nu reset-skip iso.disk               # un-skip (wizard skips land in prefs)
+sudo nu alx.nu reset-skip all
 ```
 
 `run`/`seq` take `key=value` pairs for the same fields the TUI dialogs edit
@@ -143,13 +185,13 @@ alx task-run base.vconsole keymap=de
 
 Task ids complete with `tab` in that mode. The original long flags
 (`--check --plan --run --run-seq --hostname --swap --user --disk`) stay frozen —
-the TUI's detached queue spawns them internally.
+legacy spawn paths still send them.
 
 The `curl | sh` wrapper downloads alx.nu into `~/.cache/alx/` (falls back to
 the cached copy when the network is down) and prints the path plus the CLI
-examples above before starting the TUI — so from the installed system you can
-run `sudo nu ~/.cache/alx/alx.nu list --state todo` directly, without the
-wrapper. Passing args skips the TUI entirely:
+examples above. With no arguments it then asks which interface you want:
+`1` the wizard, `2` the TUI, `3` just print the CLI help — `ALX_MODE=wizard|tui|help`
+answers the question without a menu. Passing args skips the menu entirely:
 `curl -fsSL https://mdrv.github.io/alx/alx.sh | sh -s -- list --state todo`.
 
 ## Developing
